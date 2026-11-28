@@ -151,3 +151,21 @@ YoussefTuto14/
 
 **Youssef Tuto14** — *YOU2SEF TU TO 14* · Build 4.1.0
 "Fluide. Propre. Sécurisé."
+
+## 📚 Catalogue des applications — The Golden Beast
+
+### Application Royal API / Clash Royale
+- **the-black-beast** — The Golden Beast : decks intelligents, méta locale, assets embarqués, synchronisation temps réel et release `v2.2.20-b105` avec APK signé.
+
+### Application APK / Mobile
+- **YoussefTuto14Android** — application mobile Android/Flutter, base native pour l'APK et les assets locaux.
+
+### Application PC / Windows
+- **YoussefTuto14** — utilitaires système Windows : nettoyage, monitoring et optimisation.
+- **MC5-Trainer** — utilitaire PC/Windows pour Modern Combat 5.
+
+### Site / Portfolio
+- **yousseftuto14.github.io** — site portfolio personnel présentant Flutter/Dart, Python et les projets.
+
+### Téléchargement
+- La release GitHub `v2.2.20-b105` contient l'APK signé `ClashIntelligence-v2.2.20-b105.apk`. L'accès nécessite d'être connecté au compte GitHub car le dépôt est privé.
