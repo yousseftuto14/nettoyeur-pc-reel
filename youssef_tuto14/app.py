@@ -15,7 +15,7 @@ from types import SimpleNamespace
 import customtkinter as ctk
 
 from . import (
-    cleaner, config, desktop_widgets, duplicates, monitor, notifications,
+    cleaner, clean_history, config, desktop_widgets, duplicates, monitor, notifications,
     processes, protection, settings, startup, storage, theme, updater, utils,
     version_history,
 )
@@ -49,8 +49,9 @@ NAV = [
     ("storage", "05", "STOCKAGE"),
     ("widgets", "06", "WIDGETS BUREAU"),
     ("tools", "07", "OUTILS"),
-    ("log", "08", "JOURNAL"),
-    ("about", "09", "À PROPOS"),
+    ("statistics", "08", "STATISTIQUES"),
+    ("log", "09", "JOURNAL"),
+    ("about", "10", "À PROPOS"),
 ]
 
 # Rôles de couleur (et non valeurs figées) : la palette peut basculer en sombre.
@@ -104,7 +105,7 @@ def security_summary() -> str:
             "",
             "JOURNALISATION",
             "Chaque action est tracée dans %APPDATA%\\The Golden Clean\\the_golden_clean.log "
-            "et consultable dans l'onglet 08 JOURNAL.",
+            "et consultable dans l'onglet 09 JOURNAL.",
         ]
     )
 
@@ -199,6 +200,14 @@ class TheGoldenCleanApp(ctk.CTk):
         self.duplicate_scanning = False
         self.selected_duplicate: int | None = None
         self._ui_ready = False  # évite une reconstruction pendant l'initialisation
+        # Mode performance : rendu allégé seulement (jamais le nettoyage/monitoring).
+        self.performance_mode = settings.get_performance_mode()
+        self.performance_var = ctk.BooleanVar(value=self.performance_mode)
+        modernui.set_performance_mode(self.performance_mode)
+        desktop_widgets.set_performance_mode(self.performance_mode)
+        self._pending_theme_rebuild = False
+        self.assistant_window: ctk.CTkToplevel | None = None
+        self.guide_waiting_result = False
 
         self._build_sidebar()
         self._build_content()
@@ -223,7 +232,7 @@ class TheGoldenCleanApp(ctk.CTk):
         freed = sum(item.freed_bytes for item in results)
         settings.mark_auto_clean_done()
         log(f"Auto-nettoyage au démarrage : {utils.format_size(freed)} libérés")
-        if hasattr(self, "freed_chart"):
+        if self._alive(getattr(self, "freed_chart", None)):
             self.freed_chart.refresh()
 
     def _on_root_configure(self, event=None) -> None:
@@ -254,6 +263,12 @@ class TheGoldenCleanApp(ctk.CTk):
             pass
 
     def _on_close(self) -> None:
+        if self.assistant_window is not None:
+            try:
+                self.assistant_window.destroy()
+            except Exception:
+                pass
+            self.assistant_window = None
         self.monitor_service.stop()
         self.storage_scanner.cancel()
         if self.duplicate_cancel is not None:
@@ -265,14 +280,14 @@ class TheGoldenCleanApp(ctk.CTk):
     # Apparence : theme.apply_theme() est la fonction centralisée.
     # ==================================================================
     def _set_appearance(self, choice: str) -> None:
-        text = str(choice).strip().lower()
-        mode = "Dark" if "sombre" in text or "dark" in text else "Light"
+        """Or / Clair, Or / Sombre ou Bleu Nuit (jamais pendant une opération)."""
+        mode = settings.normalize_appearance(choice)
         if mode == theme.current_mode() and config.APPEARANCE == mode:
             return
         if self.cleaning_running or self.duplicate_scanning:
             messagebox.showinfo(
                 "Apparence",
-                "Une opération est en cours. Le thème sera appliqué une fois terminée.",
+                "Nettoyage ou analyse en cours : change de thème une fois l'opération terminée.",
             )
             self._refresh_appearance_buttons()
             return
@@ -298,9 +313,19 @@ class TheGoldenCleanApp(ctk.CTk):
             return
         self.after(0, self._rebuild_ui)
 
+    def _flush_pending_rebuild(self) -> None:
+        """Applique un changement de thème différé à la fin d'une opération."""
+        if self._pending_theme_rebuild and not self.cleaning_running and not self.duplicate_scanning:
+            self._pending_theme_rebuild = False
+            self._rebuild_ui()
+
     def _rebuild_ui(self) -> None:
         """Reconstruit les vues avec la palette active, sans toucher aux canvas en cours."""
         if not self.winfo_exists():
+            return
+        if self.cleaning_running or self.duplicate_scanning:
+            # Garde identique à celle du sélecteur : jamais pendant un nettoyage/scan.
+            self._pending_theme_rebuild = True
             return
         # Ne détruire que la coquille : les Toplevel (widgets bureau) sont aussi
         # des enfants de la racine Tk et doivent être restaurés séparément.
@@ -325,6 +350,11 @@ class TheGoldenCleanApp(ctk.CTk):
         self._build_content()
         self.show_view(self.current_view)
         self.widget_manager.retheme_all()
+        if self.assistant_window is not None:
+            try:
+                self._guide_render()  # palette également rafraîchie dans l'assistant
+            except Exception:
+                pass
         log(f"Interface reconstruite — apparence {theme.current_mode()}.")
 
     # ==================================================================
@@ -394,6 +424,18 @@ class TheGoldenCleanApp(ctk.CTk):
                 fg_color=COLORS["orange"], hover_color=tint(COLORS["orange"], 0.8),
                 text_color=COLORS["bg"], command=utils.request_admin,
             ).pack(fill="x", padx=10, pady=(0, 10))
+        ctk.CTkCheckBox(
+            bottom, text="MODE PERFORMANCE", variable=self.performance_var,
+            font=FONT_SMALL, checkbox_width=14, checkbox_height=14,
+            fg_color=COLORS["accent"], hover_color=tint(COLORS["accent"], 0.7),
+            command=self._toggle_performance_mode,
+        ).pack(fill="x", padx=12, pady=(2, 0))
+        self.perf_status_label = ctk.CTkLabel(
+            bottom, text="", font=FONT_SMALL,
+            text_color=COLORS["text_muted"], anchor="w",
+        )
+        self.perf_status_label.pack(fill="x", padx=14, pady=(0, 10))
+        self._refresh_performance_ui()
 
     def _build_content(self) -> None:
         root = ctk.CTkFrame(self, fg_color=COLORS["bg"], corner_radius=0)
@@ -443,6 +485,7 @@ class TheGoldenCleanApp(ctk.CTk):
             ("storage", self._build_storage),
             ("widgets", self._build_widgets),
             ("tools", self._build_tools),
+            ("statistics", self._build_statistics),
             ("log", self._build_log),
             ("about", self._build_about),
         ):
@@ -463,6 +506,7 @@ class TheGoldenCleanApp(ctk.CTk):
             "storage": "Analyse du stockage",
             "widgets": "Widgets du bureau",
             "tools": "Outils avancés",
+            "statistics": "Statistiques · 30 jours",
             "log": "Journal des opérations",
             "about": "Signature",
         }
@@ -476,7 +520,7 @@ class TheGoldenCleanApp(ctk.CTk):
             self._refresh_processes()
         elif key == "cleaning":
             self._populate_tasks()
-            if hasattr(self, "freed_chart"):
+            if self._alive(getattr(self, "freed_chart", None)):
                 self.freed_chart.refresh()
         elif key == "startup":
             self._refresh_startup()
@@ -488,6 +532,8 @@ class TheGoldenCleanApp(ctk.CTk):
             self._refresh_log()
         elif key == "tools":
             self._refresh_history()
+        elif key == "statistics":
+            self._refresh_statistics()
 
     # ==================================================================
     # Monitoring
@@ -555,7 +601,7 @@ class TheGoldenCleanApp(ctk.CTk):
             ("LIBÉRER LA RAM", COLORS["green"], self._free_ram),
             ("FERMER APPS SÛRES", COLORS["orange"], self._close_all_safe),
             ("APPLIS PROTÉGÉES", COLORS["purple"], self._open_whitelist),
-            ("MODE PERFORMANCE", COLORS["orange"], self._performance_mode),
+            ("NETTOYAGE RAPIDE", COLORS["orange"], self._performance_mode),
             ("RAPPORT SYSTÈME", COLORS["info"], self._export_report),
             ("GESTION DÉMARRAGE", COLORS["pink"], lambda: self.show_view("startup")),
             ("NETTOYAGE COMPLET", COLORS["accent"], self._quick_full_clean),
@@ -567,6 +613,16 @@ class TheGoldenCleanApp(ctk.CTk):
                 border_color=tint(color, 0.4), command=command,
             ).pack(fill="x", padx=14, pady=4)
 
+        self.perf_action_button = ctk.CTkButton(
+            actions, text="", height=38, font=FONT_BODY, anchor="w",
+            fg_color=tint(COLORS["info"], 0.16), hover_color=tint(COLORS["info"], 0.32),
+            text_color=COLORS["info"], border_width=1,
+            border_color=tint(COLORS["info"], 0.4),
+            command=self._toggle_performance_mode,
+        )
+        self.perf_action_button.pack(fill="x", padx=14, pady=4)
+        self._refresh_performance_ui()
+
         ctk.CTkLabel(
             actions,
             text="Chaque action exclut le système, la sécurité\n"
@@ -574,6 +630,56 @@ class TheGoldenCleanApp(ctk.CTk):
             font=FONT_SMALL, text_color=COLORS["text_muted"],
             justify="left", anchor="w",
         ).pack(fill="x", padx=16, pady=(14, 16))
+
+    @staticmethod
+    def _alive(widget) -> bool:
+        """Un widget peut être détruit par une reconstruction de thème."""
+        try:
+            return widget is not None and bool(widget.winfo_exists())
+        except Exception:
+            return False
+
+    # ------------------------------------------------------------------
+    # Mode performance : seulement le rendu, jamais la surveillance.
+    # ------------------------------------------------------------------
+    def _ui_poll_ms(self) -> int:
+        return config.PERF_POLL_MS if self.performance_mode else config.POLL_MS
+
+    def _ui_tick_ms(self) -> int:
+        return config.PERF_UI_TICK_MS if self.performance_mode else config.UI_TICK_MS
+
+    def _search_debounce_ms(self) -> int:
+        return config.PERF_SEARCH_DEBOUNCE_MS if self.performance_mode else 180
+
+    def _toggle_performance_mode(self) -> None:
+        """Retour instantané : un clic rétablit le rendu normal."""
+        enabled = bool(self.performance_var.get())
+        self.performance_mode = settings.set_performance_mode(enabled)
+        modernui.set_performance_mode(self.performance_mode)
+        desktop_widgets.set_performance_mode(self.performance_mode)
+        if self._alive(getattr(self, "freed_chart", None)):
+            self.freed_chart.max_points = (
+                config.PERF_CHART_POINTS if self.performance_mode else 60
+            )
+            self.freed_chart.refresh()
+        self._refresh_statistics()
+        self._refresh_performance_ui()
+        log(f"Mode performance (rendu) : {'activé' if enabled else 'désactivé'}")
+
+    def _refresh_performance_ui(self) -> None:
+        label = getattr(self, "perf_status_label", None)
+        if self._alive(label):
+            label.configure(
+                text=("RENDU ALLÉGÉ · monitoring actif"
+                      if self.performance_mode else "RENDU NORMAL · monitoring actif"),
+                text_color=COLORS["info"] if self.performance_mode else COLORS["text_muted"],
+            )
+        button = getattr(self, "perf_action_button", None)
+        if self._alive(button):
+            button.configure(
+                text=("RENDU PERFORMANCE : ON  (clic = OFF)"
+                      if self.performance_mode else "RENDU PERFORMANCE : OFF  (clic = ON)")
+            )
 
     def _poll(self) -> None:
         """Lit le snapshot du thread de monitoring (jamais de calcul lourd ici)."""
@@ -632,13 +738,13 @@ class TheGoldenCleanApp(ctk.CTk):
         except Exception as exc:
             log(f"Poll : {exc}", "WARNING")
         self.poll_count += 1
-        self.after(config.POLL_MS, self._poll)
+        self.after(self._ui_poll_ms(), self._poll)
 
     def _animate(self) -> None:
         if self.current_view == "monitoring" and not modernui.PAINT_PAUSED:
             for card in (self.cpu_card, self.ram_card, self.gpu_card):
                 card.gauge.tick()
-        self.after(config.UI_TICK_MS, self._animate)
+        self.after(self._ui_tick_ms(), self._animate)
 
     # ==================================================================
     # Processus
@@ -721,7 +827,7 @@ class TheGoldenCleanApp(ctk.CTk):
                 self.after_cancel(self._search_timer)
             except Exception:
                 pass
-        self._search_timer = self.after(180, self._refresh_processes)
+        self._search_timer = self.after(self._search_debounce_ms(), self._refresh_processes)
 
     def _refresh_processes(self, sort_by: str = "memory") -> None:
         """Lit le snapshot du thread : aucun scan disque/CPU dans l'interface."""
@@ -905,6 +1011,12 @@ class TheGoldenCleanApp(ctk.CTk):
         left.grid_rowconfigure(1, weight=1)
         controls = ctk.CTkFrame(left, fg_color="transparent")
         controls.grid(row=0, column=0, sticky="ew", padx=14, pady=12)
+        ctk.CTkButton(
+            controls, text="ASSISTANT GUIDÉ", height=28, width=130, font=FONT_SMALL,
+            fg_color=tint(COLORS["green"], 0.2), text_color=COLORS["green"],
+            border_width=1, border_color=tint(COLORS["green"], 0.45),
+            command=self._open_guided_assistant,
+        ).pack(side="right", padx=(0, 8))
         for text, command in (
             ("SÛR", lambda: self._select_tasks(default_only=True)),
             ("TOUT", lambda: self._select_tasks()),
@@ -1038,9 +1150,9 @@ class TheGoldenCleanApp(ctk.CTk):
         for task in dns:
             cleaner.clean_task(task)
         self._refresh_processes()
-        if hasattr(self, "freed_chart"):
+        if self._alive(getattr(self, "freed_chart", None)):
             self.freed_chart.refresh()
-        self._report("MODE PERFORMANCE", results)
+        self._report("NETTOYAGE RAPIDE", results)
 
     def _export_report(self) -> None:
         """Écrit un rapport texte complet sur le Bureau."""
@@ -1213,8 +1325,297 @@ class TheGoldenCleanApp(ctk.CTk):
         self.result_box.insert("1.0", "\n".join(lines))
         self.result_box.configure(state="disabled")
         log(f"Nettoyage : {utils.format_size(freed)} libérés")
-        if hasattr(self, "freed_chart"):
+        if self._alive(getattr(self, "freed_chart", None)):
             self.freed_chart.refresh()
+        if self._alive(getattr(self, "stats_chart", None)):
+            self._refresh_statistics()
+        if self.guide_waiting_result:
+            self._guide_show_results(results, freed, deleted, skipped)
+        self._flush_pending_rebuild()
+
+    # ==================================================================
+    # Assistant guidé (parcours sûr, jamais tout cocher automatiquement)
+    # ==================================================================
+    def _open_guided_assistant(self) -> None:
+        if self.cleaning_running or self.duplicate_scanning:
+            messagebox.showinfo(
+                "Occupé", "Termine l'opération en cours avant d'ouvrir l'assistant."
+            )
+            return
+        if self.assistant_window is not None and self.assistant_window.winfo_exists():
+            self.assistant_window.lift()
+            return
+        window = ctk.CTkToplevel(self)
+        window.title("Assistant guidé — nettoyage sûr")
+        window.geometry("760x640")
+        window.minsize(620, 520)
+        window.transient(self)
+        window.configure(fg_color=COLORS["bg"])
+        window.protocol("WM_DELETE_WINDOW", self._close_guided_assistant)
+        self.assistant_window = window
+
+        head = ctk.CTkFrame(window, fg_color="transparent")
+        head.pack(fill="x", padx=22, pady=(18, 6))
+        ctk.CTkLabel(
+            head, text="ASSISTANT GUIDÉ", font=FONT_H2, text_color=COLORS["text"]
+        ).pack(side="left")
+        self.guide_step_label = ctk.CTkLabel(
+            head, text="", font=FONT_SMALL, text_color=COLORS["accent"]
+        )
+        self.guide_step_label.pack(side="right")
+
+        self.guide_body = ctk.CTkScrollableFrame(
+            window, fg_color=COLORS["panel"], corner_radius=14,
+            border_width=1, border_color=COLORS["border"],
+        )
+        self.guide_body.pack(fill="both", expand=True, padx=22, pady=6)
+        self.guide_nav = ctk.CTkFrame(window, fg_color="transparent")
+        self.guide_nav.pack(fill="x", padx=22, pady=(6, 18))
+
+        self.guide_step = 0
+        self.guide_vars = {}
+        self.guide_sizes = {}
+        self.guide_results = None
+        self.guide_waiting_result = False
+        self._guide_render()
+
+    def _close_guided_assistant(self) -> None:
+        window = self.assistant_window
+        self.assistant_window = None
+        self.guide_waiting_result = False
+        if window is not None:
+            try:
+                window.destroy()
+            except Exception:
+                pass
+
+    @staticmethod
+    def _safe_default_tasks() -> list:
+        """Caches/temporaires autorisés uniquement (jamais les tâches 'attention')."""
+        return [
+            task for task in cleaner.get_tasks()
+            if task.enabled_by_default and not task.caution
+        ]
+
+    def _guide_nav_button(self, text: str, command, primary: bool = False) -> None:
+        ctk.CTkButton(
+            self.guide_nav, text=text, height=34, font=FONT_SMALL,
+            fg_color=COLORS["accent"] if primary else COLORS["panel_light"],
+            hover_color=tint(COLORS["accent"], 0.75) if primary else COLORS["border"],
+            text_color=COLORS["bg"] if primary else COLORS["text"],
+            command=command,
+        ).pack(side="left", padx=(0, 8))
+
+    def _guide_clear(self) -> None:
+        for widget in list(self.guide_body.winfo_children()):
+            widget.destroy()
+        for widget in list(self.guide_nav.winfo_children()):
+            widget.destroy()
+
+    def _guide_text(self, text: str, primary: bool = False) -> None:
+        ctk.CTkLabel(
+            self.guide_body, text=text, font=FONT_BODY if primary else FONT_SMALL,
+            text_color=COLORS["text"] if primary else COLORS["text_muted"],
+            justify="left", anchor="w", wraplength=680,
+        ).pack(fill="x", padx=18, pady=(12 if primary else 2, 6))
+
+    def _guide_render(self) -> None:
+        """Affiche l'étape courante du parcours."""
+        window = self.assistant_window
+        if window is None or not window.winfo_exists():
+            return
+        previous = {
+            key: variable.get()
+            for key, variable in getattr(self, "guide_vars", {}).items()
+        }
+        self._guide_clear()
+        step = self.guide_step
+        titles = (
+            "1/6  INTRODUCTION", "2/6  ANALYSE", "3/6  SÉLECTION EXPLICITE",
+            "4/6  RÉSUMÉ EXACT", "5/6  CONFIRMATION", "6/6  RÉSULTAT",
+        )
+        self.guide_step_label.configure(text=titles[step] if step < len(titles) else "")
+
+        if step == 0:
+            self._guide_text(
+                "Ce parcours nettoie uniquement des caches et fichiers temporaires connus.",
+                primary=True,
+            )
+            self._guide_text(
+                "Whitelist stricte, aucun fichier Windows / Defender / antivirus / pare-feu, "
+                "fichiers verrouillés ignorés, journal complet. Les doublons et fichiers "
+                "choisis vont à la Corbeille ; les caches régénérables sont vidés.\n\n"
+                "Rien n'est coché automatiquement sur toutes les tâches : seuls les "
+                "temporaires et caches sûrs sont proposés par défaut.",
+            )
+            self._guide_nav_button("ANNULER", self._close_guided_assistant)
+            self._guide_nav_button(
+                "COMMENCER L'ANALYSE", lambda: self._guide_start_analysis(), primary=True
+            )
+        elif step == 1:
+            self._guide_text(
+                "Analyse en cours (lecture seule). Aucune suppression n'est effectuée.",
+                primary=True,
+            )
+            self.guide_status = ctk.CTkLabel(
+                self.guide_body, text="Estimation des éléments sûrs…",
+                font=FONT_SMALL, text_color=COLORS["accent"], anchor="w",
+            )
+            self.guide_status.pack(fill="x", padx=18, pady=10)
+            self._guide_nav_button("RETOUR", lambda: self._guide_go(0))
+        elif step == 2:
+            self._guide_text(
+                "Choisis explicitement les tâches à exécuter.", primary=True
+            )
+            self._guide_text(
+                "Cochées par défaut : temporaires et caches sûrs uniquement. "
+                "Les éléments « OPTIONNEL » ne sont jamais cochés automatiquement.",
+            )
+            for task in cleaner.get_tasks():
+                row = ctk.CTkFrame(
+                    self.guide_body, fg_color=COLORS["panel_light"], corner_radius=10
+                )
+                row.pack(fill="x", padx=12, pady=3)
+                variable = ctk.BooleanVar(
+                    value=previous.get(
+                        task.id, task.enabled_by_default and not task.caution
+                    )
+                )
+                self.guide_vars[task.id] = variable
+                ctk.CTkCheckBox(
+                    row, text="", variable=variable, width=22,
+                    checkbox_width=16, checkbox_height=16,
+                    fg_color=COLORS["accent"],
+                ).pack(side="left", padx=(8, 2), pady=8)
+                ctk.CTkLabel(
+                    row, text=task.name, font=FONT_SMALL,
+                    text_color=COLORS["text"], anchor="w",
+                ).pack(side="left", padx=4)
+                badge = "OPTIONNEL" if task.caution else "SÛR"
+                size = self.guide_sizes.get(task.id)
+                detail = f"{badge}" + (f"  ·  ~{utils.format_size(size)}" if size else "")
+                ctk.CTkLabel(
+                    row, text=detail, font=FONT_SMALL,
+                    text_color=COLORS["orange"] if task.caution else COLORS["green"],
+                ).pack(side="right", padx=10)
+            self._guide_nav_button("RIEN", self._guide_none)
+            self._guide_nav_button("SÛRS PAR DÉFAUT", self._guide_defaults)
+            self._guide_nav_button("RÉSUMÉ", lambda: self._guide_go(3), primary=True)
+        elif step == 3:
+            selected = self._guide_selected_tasks()
+            self._guide_text("Résumé exact de la sélection.", primary=True)
+            if not selected:
+                self._guide_text("Aucune tâche sélectionnée. Reviens en arrière pour en choisir.")
+            else:
+                estimate = sum(self.guide_sizes.get(task.id, 0) for task in selected)
+                self._guide_text(
+                    f"{len(selected)} tâche(s) sélectionnée(s) :\n"
+                    + "\n".join(f"• {task.name}" for task in selected)
+                )
+                self._guide_text(
+                    f"Estimation (lecture seule) : {utils.format_size(estimate)}. "
+                    "Le montant réellement libéré sera affiché après le nettoyage."
+                )
+            self._guide_nav_button("SÉLECTION", lambda: self._guide_go(2))
+            self._guide_nav_button(
+                "CONFIRMER", lambda: self._guide_go(4), primary=bool(selected)
+            )
+        elif step == 4:
+            selected = self._guide_selected_tasks()
+            self._guide_text("Dernière vérification avant nettoyage.", primary=True)
+            self._guide_text(
+                f"{len(selected)} tâche(s), caches et temporaires uniquement.\n"
+                "Aucun fichier système, aucune modification de Defender / antivirus / "
+                "pare-feu. Le journal reste actif.\n"
+                "Confirmer lance le nettoyage réel."
+            )
+            self._guide_nav_button("RÉSUMÉ", lambda: self._guide_go(3))
+            self._guide_nav_button(
+                "NETTOYER", self._guide_confirm_clean, primary=True
+            )
+        else:
+            results = self.guide_results
+            self._guide_text("Résultat du nettoyage guidé.", primary=True)
+            if results is None:
+                self._guide_text("Nettoyage en cours… le rapport apparaîtra ici.")
+            else:
+                payload, freed, deleted, skipped = results
+                lines = [f"• {item.task_name} → {utils.format_size(item.freed_bytes)}"
+                         for item in payload]
+                self._guide_text("\n".join(lines) or "Aucune tâche exécutée.")
+                self._guide_text(
+                    f"LIBÉRÉ : {utils.format_size(freed)}  ·  SUPPRIMÉS : {deleted}  ·  "
+                    f"IGNORÉS (verrouillés) : {skipped}\nSÉCURITÉ WINDOWS : INTACTE"
+                )
+            self._guide_nav_button("TERMINER", self._close_guided_assistant, primary=True)
+
+    def _guide_go(self, step: int) -> None:
+        self.guide_step = step
+        self._guide_render()
+
+    def _guide_start_analysis(self) -> None:
+        if self.cleaning_running or self.duplicate_scanning:
+            messagebox.showinfo("Occupé", "Opération en cours, analyse différée.")
+            return
+        self._guide_go(1)
+
+        def worker() -> None:
+            tasks = self._safe_default_tasks()
+            sizes = {task.id: cleaner.estimate_size(task) for task in tasks}
+            self.after(0, lambda: self._guide_finish_analysis(sizes))
+
+        threading.Thread(target=worker, daemon=True, name="tgc-guide").start()
+
+    def _guide_finish_analysis(self, sizes: dict) -> None:
+        if self.assistant_window is None or not self.assistant_window.winfo_exists():
+            return
+        self.guide_sizes = dict(sizes)
+        self.guide_vars = {}
+        self._guide_go(2)
+
+    def _guide_defaults(self) -> None:
+        selected = {task.id for task in self._safe_default_tasks()}
+        for task_id, variable in self.guide_vars.items():
+            variable.set(task_id in selected)
+
+    def _guide_none(self) -> None:
+        for variable in self.guide_vars.values():
+            variable.set(False)
+
+    def _guide_selected_tasks(self) -> list:
+        return [
+            task for task in cleaner.get_tasks()
+            if self.guide_vars.get(task.id) is not None
+            and self.guide_vars[task.id].get()
+        ]
+
+    def _guide_confirm_clean(self) -> None:
+        if self.cleaning_running:
+            messagebox.showinfo("Occupé", "Un nettoyage est déjà en cours.")
+            return
+        selected = self._guide_selected_tasks()
+        if not selected:
+            messagebox.showinfo("Sélection", "Coche au moins une tâche.")
+            return
+        names = "\n".join(f"• {task.name}" for task in selected)
+        if not messagebox.askyesno(
+            "Confirmation",
+            f"{len(selected)} tâche(s) vont être nettoyées :\n{names}\n\n"
+            "Caches et temporaires de la whitelist uniquement.\nContinuer ?",
+        ):
+            return
+        self.show_view("cleaning")
+        for task in cleaner.get_tasks():
+            self.cleaning_vars[task.id].set(task.id in {item.id for item in selected})
+        self.guide_results = None
+        self.guide_waiting_result = True
+        self._guide_go(5)
+        self._start_cleaning(selected)
+
+    def _guide_show_results(self, results, freed, deleted, skipped) -> None:
+        self.guide_waiting_result = False
+        self.guide_results = (results, freed, deleted, skipped)
+        self._guide_go(5)
 
     # ==================================================================
     # Démarrage
@@ -1939,6 +2340,194 @@ class TheGoldenCleanApp(ctk.CTk):
         )
         self.history_box.configure(state="disabled")
 
+    # ==================================================================
+    # Statistiques 30 jours (données réelles de clean_history.json)
+    # ==================================================================
+    def _build_statistics(self, parent: ctk.CTkFrame) -> None:
+        parent.grid_columnconfigure(0, weight=1)
+        scroll = ctk.CTkScrollableFrame(parent, fg_color="transparent")
+        scroll.pack(fill="both", expand=True)
+        scroll.grid_columnconfigure(0, weight=1)
+
+        header = ctk.CTkFrame(
+            scroll, fg_color=COLORS["panel"], corner_radius=20,
+            border_width=1, border_color=COLORS["border"],
+        )
+        header.pack(fill="x", padx=24, pady=(24, 12))
+        header.grid_columnconfigure(0, weight=1)
+        ctk.CTkLabel(
+            header, text="STATISTIQUES — 30 DERNIERS JOURS", font=FONT_H2,
+            text_color=COLORS["text"],
+        ).grid(row=0, column=0, sticky="w", padx=20, pady=(16, 4))
+        ctk.CTkButton(
+            header, text="ACTUALISER", font=FONT_SMALL, height=30,
+            fg_color=COLORS["panel_light"], hover_color=COLORS["border"],
+            text_color=COLORS["text"], command=self._refresh_statistics,
+        ).grid(row=0, column=1, sticky="e", padx=20, pady=(16, 4))
+        ctk.CTkLabel(
+            header,
+            text=(
+                "Lecture de %APPDATA%\\The Golden Clean\\clean_history.json — "
+                "aucune valeur estimée ni inventée."
+            ),
+            font=FONT_SMALL, text_color=COLORS["text_muted"],
+            justify="left", anchor="w",
+        ).grid(row=1, column=0, columnspan=2, sticky="w", padx=20, pady=(0, 14))
+
+        kpis = ctk.CTkFrame(scroll, fg_color="transparent")
+        kpis.pack(fill="x", padx=24, pady=(0, 12))
+        kpis.grid_columnconfigure((0, 1, 2), weight=1)
+        self.stat_total_label = self._stat_kpi(kpis, "TOTAL LIBÉRÉ / 30 J", 0)
+        self.stat_operations_label = self._stat_kpi(kpis, "OPÉRATIONS", 1)
+        self.stat_days_label = self._stat_kpi(kpis, "JOURS ACTIFS", 2)
+
+        self.stats_empty_label = ctk.CTkLabel(
+            scroll, text="Aucun nettoyage sur les 30 derniers jours",
+            font=FONT_H2, text_color=COLORS["text_muted"], anchor="w",
+        )
+
+        data = ctk.CTkFrame(scroll, fg_color="transparent")
+        data.grid_columnconfigure(0, weight=1)
+        self.stats_data_frame = data
+
+        chart_card = ctk.CTkFrame(
+            data, fg_color=COLORS["panel"], corner_radius=20,
+            border_width=1, border_color=COLORS["border"],
+        )
+        chart_card.grid(row=0, column=0, sticky="ew")
+        ctk.CTkLabel(
+            chart_card, text="CUMUL QUOTIDIEN", font=FONT_H3,
+            text_color=COLORS["text"],
+        ).pack(anchor="w", padx=18, pady=(14, 6))
+        self.stats_chart = FreedChart(
+            chart_card, height=120, max_points=config.STATS_DAYS,
+            title="30 JOURS / CUMUL RÉEL",
+            empty_text="Aucun nettoyage sur les 30 derniers jours",
+        )
+        self.stats_chart.pack(fill="x", padx=16, pady=(0, 16))
+
+        day_card = ctk.CTkFrame(
+            data, fg_color=COLORS["panel"], corner_radius=20,
+            border_width=1, border_color=COLORS["border"],
+        )
+        day_card.grid(row=1, column=0, sticky="ew", pady=(12, 0))
+        ctk.CTkLabel(
+            day_card, text="RÉPARTITION PAR JOUR", font=FONT_H3,
+            text_color=COLORS["text"],
+        ).pack(anchor="w", padx=18, pady=(14, 6))
+        self.stat_day_list = ModernList(
+            day_card,
+            columns=[
+                {"key": "date", "label": "JOUR", "width": 120, "font": FONT_SMALL},
+                {"key": "operations", "label": "OPÉRATIONS", "width": 110, "font": FONT_SMALL},
+                {"key": "freed", "label": "LIBÉRÉ (RÉEL)", "font": FONT_SMALL},
+            ],
+            row_height=28, height=170,
+        )
+        self.stat_day_list.pack(fill="x", padx=10, pady=(0, 12))
+
+        cat_card = ctk.CTkFrame(
+            data, fg_color=COLORS["panel"], corner_radius=20,
+            border_width=1, border_color=COLORS["border"],
+        )
+        cat_card.grid(row=2, column=0, sticky="ew", pady=(12, 0))
+        ctk.CTkLabel(
+            cat_card, text="RÉPARTITION PAR CATÉGORIE", font=FONT_H3,
+            text_color=COLORS["text"],
+        ).pack(anchor="w", padx=18, pady=(14, 4))
+        self.stat_category_note = ctk.CTkLabel(
+            cat_card, text="", font=FONT_SMALL,
+            text_color=COLORS["text_muted"], anchor="w",
+        )
+        self.stat_category_note.pack(fill="x", padx=18)
+        self.stat_category_list = ModernList(
+            cat_card,
+            columns=[
+                {"key": "category", "label": "CATÉGORIE", "width": 180, "font": FONT_SMALL},
+                {"key": "operations", "label": "OPÉRATIONS", "width": 110, "font": FONT_SMALL},
+                {"key": "freed", "label": "LIBÉRÉ (RÉEL)", "font": FONT_SMALL},
+            ],
+            row_height=28, height=150,
+        )
+        self.stat_category_list.pack(fill="x", padx=10, pady=(6, 12))
+
+        self._refresh_statistics()
+
+    def _stat_kpi(self, parent: ctk.CTkFrame, title: str, column: int) -> ctk.CTkLabel:
+        card = ctk.CTkFrame(
+            parent, fg_color=COLORS["panel"], corner_radius=16,
+            border_width=1, border_color=COLORS["border"],
+        )
+        card.grid(row=0, column=column, sticky="ew", padx=(0 if column == 0 else 10, 0))
+        ctk.CTkLabel(
+            card, text=title, font=FONT_SMALL,
+            text_color=COLORS["text_muted"], anchor="w",
+        ).pack(fill="x", padx=16, pady=(14, 2))
+        value = ctk.CTkLabel(
+            card, text="—", font=FONT_H2, text_color=COLORS["accent"], anchor="w"
+        )
+        value.pack(fill="x", padx=16, pady=(0, 16))
+        return value
+
+    def _refresh_statistics(self) -> None:
+        """Recharge l'historique réel (verrou interne) et met à jour le panneau."""
+        if not self._alive(getattr(self, "stats_chart", None)):
+            return
+        categories = {task.id: task.category for task in cleaner.get_tasks()}
+
+        def resolver(source):
+            text = str(source or "")
+            if text.startswith("tache:"):
+                return categories.get(text.split(":", 1)[1])
+            return None  # opération groupée : catégorie non attribuable
+
+        stats = clean_history.stats_30_days(
+            days=config.STATS_DAYS, category_resolver=resolver
+        )
+        self.stat_total_label.configure(text=utils.format_size(stats["total_freed"]))
+        self.stat_operations_label.configure(text=str(stats["operations"]))
+        self.stat_days_label.configure(text=str(stats["active_days"]))
+
+        if stats["operations"] == 0:
+            self.stats_chart.set_points([])
+            self.stats_data_frame.pack_forget()
+            self.stats_empty_label.pack(fill="x", padx=24, pady=24)
+        else:
+            self.stats_empty_label.pack_forget()
+            self.stats_data_frame.pack(fill="x", padx=24, pady=(0, 24))
+            max_points = config.PERF_CHART_POINTS if self.performance_mode else config.STATS_DAYS
+            self.stats_chart.max_points = max_points
+            self.stats_chart.set_points(stats["points"][-max_points:])
+            self.stat_day_list.set_rows(
+                [
+                    {
+                        "date": item["date"],
+                        "operations": str(item["operations"]),
+                        "freed": utils.format_size(item["freed_bytes"]),
+                    }
+                    for item in stats["by_day"]
+                ]
+            )
+            self.stat_category_note.configure(
+                text=(
+                    "Catégories déduites des tâches enregistrées. "
+                    "Les opérations groupées ne sont pas ventilées."
+                    if stats["by_category"]
+                    else "Aucune catégorie attribuable : seules les opérations "
+                         "groupées ont été enregistrées."
+                )
+            )
+            self.stat_category_list.set_rows(
+                [
+                    {
+                        "category": item["category"],
+                        "operations": str(item["operations"]),
+                        "freed": utils.format_size(item["freed_bytes"]),
+                    }
+                    for item in stats["by_category"]
+                ]
+            )
+
     # ------------------------------------------------------------------
     # Doublons (lecture seule, suppression par la Corbeille uniquement)
     # ------------------------------------------------------------------
@@ -1984,6 +2573,7 @@ class TheGoldenCleanApp(ctk.CTk):
         self.duplicate_groups = groups or []
         self.selected_duplicate = None
         self._render_duplicate_rows()
+        self._flush_pending_rebuild()
         if error:
             self.duplicate_status.configure(text=f"ÉCHEC — {error}")
         elif cancelled:
@@ -2241,8 +2831,9 @@ class TheGoldenCleanApp(ctk.CTk):
         for fact in (
             "Télémétrie temps réel : CPU · RAM · GPU · Réseau · Disque",
             f"{len(cleaner.get_tasks())} modules de nettoyage certifiés sûrs",
-            "Historique réel de l'espace libéré + widgets bureau persistants",
-            "Or / Clair et Or / Sombre au choix",
+            "Historique réel de l'espace libéré + statistiques 30 jours",
+            "Or / Clair, Or / Sombre et Bleu Nuit au choix",
+            "Assistant guidé et mode performance (rendu uniquement)",
             "Windows 10 / 11  ·  moteur de monitoring séparé",
         ):
             ctk.CTkLabel(
@@ -2254,9 +2845,11 @@ class TheGoldenCleanApp(ctk.CTk):
         ).pack(pady=(22, 8))
         appearance_row = ctk.CTkFrame(card, fg_color="transparent")
         self.appearance_buttons: dict[str, ctk.CTkButton] = {}
-        for label, mode in (("Or / Clair", "Light"), ("Or / Sombre", "Dark")):
+        for label, mode in (
+            ("Or / Clair", "Light"), ("Or / Sombre", "Dark"), ("Bleu Nuit", "Night"),
+        ):
             button = ctk.CTkButton(
-                appearance_row, text=label, width=150, height=34, font=FONT_BODY,
+                appearance_row, text=label, width=130, height=34, font=FONT_BODY,
                 command=lambda selected_mode=mode: self._set_appearance(selected_mode),
             )
             button.pack(side="left", padx=(0, 8))

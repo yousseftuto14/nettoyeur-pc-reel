@@ -31,6 +31,19 @@ METRICS: dict[str, dict] = {
     "disk": {"label": "STOCKAGE", "color": COLORS["orange"], "unit": "%"},
 }
 
+PERFORMANCE_MODE = False  # rafraîchissement allégé, sans couper le monitoring
+WIDGET_REFRESH_MS = 700
+
+
+def set_performance_mode(enabled: bool) -> None:
+    """Ralentit les widgets bureau en mode performance (réversible)."""
+    global PERFORMANCE_MODE
+    PERFORMANCE_MODE = bool(enabled)
+
+
+def widget_refresh_ms() -> int:
+    return config.PERF_WIDGET_MS if PERFORMANCE_MODE else WIDGET_REFRESH_MS
+
 
 def refresh_metrics() -> None:
     """Réaligne les couleurs des métriques sur la palette active (API inchangée)."""
@@ -160,7 +173,7 @@ class DesktopWidget(ctk.CTkToplevel):
         self._build()
         self._sync_state()
         self._update()
-        self._after_id = self.after(700, self._loop)
+        self._after_id = self.after(widget_refresh_ms(), self._loop)
 
         self.bind("<ButtonPress-3>", lambda event: self._open_menu())
         self.bind("<ButtonPress-1>", self._drag_start)
@@ -376,7 +389,7 @@ class DesktopWidget(ctk.CTkToplevel):
         self._close_menu()
 
     def refresh_theme(self) -> None:
-        """Reconstruit le widget avec la palette active (clair ou sombre or)."""
+        """Reconstruit le widget avec la palette active (Or / Clair, Or / Sombre, Bleu Nuit)."""
         refresh_metrics()
         self._close_menu()
         if self._control is not None:
@@ -456,7 +469,7 @@ class DesktopWidget(ctk.CTkToplevel):
     # ------------------------------------------------------------------
     def _loop(self) -> None:
         self._update()
-        self._after_id = self.after(700, self._loop)
+        self._after_id = self.after(widget_refresh_ms(), self._loop)
 
     def _update(self) -> None:
         try:

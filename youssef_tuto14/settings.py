@@ -13,18 +13,26 @@ DEFAULTS = {
     "auto_clean": False,
     "last_auto_clean": "",
     "show_widgets_on_start": True,
-    "appearance": "Light",  # "Light" (Or / Clair) ou "Dark" (Or / Sombre)
+    # "Light" (Or / Clair), "Dark" (Or / Sombre), "Night" (Bleu Nuit)
+    "appearance": "Light",
+    "performance_mode": False,  # rendu allégé uniquement, jamais le nettoyage
 }
+
+APPEARANCE_MODES = ("Light", "Dark", "Night")
 
 
 def normalize_appearance(value) -> str:
-    """Transforme toute valeur lue dans settings.json en 'Light' ou 'Dark'."""
-    text = str(value or "").strip().lower()
-    return "Dark" if text in ("dark", "sombre", "dark-gold", "sombre-or") else "Light"
+    """Transforme toute valeur lue dans settings.json en mode connu."""
+    text = str(value or "").strip().lower().replace("_", "-").replace(" ", "-")
+    if text in ("dark", "sombre", "dark-gold", "sombre-or", "noir"):
+        return "Dark"
+    if text in ("night", "nuit", "bleu-nuit", "bleu-nuit-or", "blue-night", "night-blue"):
+        return "Night"
+    return "Light"
 
 
 def get_appearance() -> str:
-    """Retourne l'apparence persistée (toujours 'Light' ou 'Dark')."""
+    """Retourne l'apparence persistée (toujours un des APPEARANCE_MODES)."""
     return normalize_appearance(load().get("appearance"))
 
 
@@ -33,6 +41,20 @@ def set_appearance(mode: str) -> str:
     value = normalize_appearance(mode)
     data = load()
     data["appearance"] = value
+    save(data)
+    return value
+
+
+def get_performance_mode() -> bool:
+    """Mode performance (rendu allégé) persistant."""
+    return bool(load().get("performance_mode", False))
+
+
+def set_performance_mode(enabled: bool) -> bool:
+    """Persiste le mode performance et retourne son nouvel état."""
+    value = bool(enabled)
+    data = load()
+    data["performance_mode"] = value
     save(data)
     return value
 

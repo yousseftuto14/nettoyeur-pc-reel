@@ -11,7 +11,7 @@ from pathlib import Path
 
 APP_NAME = "The Golden Clean"
 APP_TAGLINE = "The Golden Clean"
-VERSION = "4.8.0"
+VERSION = "4.9.0"
 AUTHOR = "Youssef"
 
 # Dépôt GitHub hébergeant les Releases de la version PC.
@@ -36,6 +36,16 @@ SAMPLE_INTERVAL_MS = 800     # fréquence d'échantillonnage du service
 UI_TICK_MS = 120             # animation des jauges (fluidité)
 POLL_MS = 650                # lecture du snapshot par l'interface
 STORAGE_MIN_FILE_MB = 25     # seuil d'affichage des gros fichiers
+
+# Mode performance (rendu uniquement) : jamais le nettoyage ni le monitoring.
+PERF_POLL_MS = 1200          # lecture du snapshot par l'interface
+PERF_UI_TICK_MS = 250        # animation des jauges
+PERF_SEARCH_DEBOUNCE_MS = 400  # debounce de la recherche de processus
+PERF_WIDGET_MS = 1400        # rafraîchissement des widgets bureau
+PERF_PAINT_SCALE = 2.5       # allonge le debounce des canvas
+PERF_CHART_POINTS = 16       # points de courbes au lieu de 48
+PERF_GRADIENT_STEPS = 6      # dégradés allégés au lieu de 40
+STATS_DAYS = 30              # fenêtre des statistiques de nettoyage
 
 
 
@@ -91,6 +101,27 @@ DARK_COLORS = {
     "border": "#4B3D22",
     "text": "#F6EBCF",
     "text_muted": "#B9A77F",
+}
+
+# Palette "Bleu Nuit" : fond profond, panneaux bleu acier, accents dorés.
+# Mêmes clés que COLORS : theme.apply_theme() remplace le contenu de COLORS.
+NIGHT_COLORS = {
+    "accent": "#E3BA55",          # or champagne sur fond profond
+    "accent_hover": "#C9A227",    # or profond
+    "green": "#5E9E86",           # vert sauge
+    "purple": "#C9A227",          # doré
+    "pink": "#D7A98C",            # cuivre doux
+    "orange": "#E3BA55",
+    "danger": "#E88880",
+    "danger_hover": "#C96A62",
+    "warning": "#E3BA55",
+    "info": "#AFC5E8",
+    "bg": "#0B1220",              # fond profond
+    "panel": "#121E33",           # panneaux
+    "panel_light": "#1A2A45",
+    "border": "#2A3B5C",
+    "text": "#EAF1FF",
+    "text_muted": "#9FB3D9",
 }
 
 # ---------------------------------------------------------------------------

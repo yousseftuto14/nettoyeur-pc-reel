@@ -8,7 +8,7 @@ from collections import deque
 import customtkinter as ctk
 import tkinter as tk
 
-from . import clean_history
+from . import clean_history, config
 from .config import COLORS
 from .utils import format_size
 
@@ -24,11 +24,29 @@ FONT_TINY = ("Segoe UI", 10)
 # déplacement des pixels (GPU/DWM) et l'interface ne sature pas le processeur.
 # ---------------------------------------------------------------------------
 PAINT_PAUSED = False
+PERFORMANCE_MODE = False  # rendu allégé ; n'affecte ni le nettoyage ni le monitoring
 _pending_paints: dict[int, str] = {}
+
+
+def set_performance_mode(enabled: bool) -> None:
+    """Active/désactive le rendu allégé (immédiat, sans reconstruire l'UI)."""
+    global PERFORMANCE_MODE
+    PERFORMANCE_MODE = bool(enabled)
+
+
+def paint_delay(delay: int) -> int:
+    """Debounce des canvas, allongé en mode performance."""
+    return int(delay * config.PERF_PAINT_SCALE) if PERFORMANCE_MODE else delay
+
+
+def chart_points() -> int:
+    """Nombre de points par courbe, réduit en mode performance."""
+    return config.PERF_CHART_POINTS if PERFORMANCE_MODE else config.HISTORY_LENGTH
 
 
 def schedule_paint(widget, method, delay: int = 90) -> None:
     """Regroupe les demandes de redessin et ignore celles pendant un resize."""
+    delay = paint_delay(delay)
     key = id(widget)
     previous = _pending_paints.pop(key, None)
     if previous:
@@ -92,9 +110,10 @@ def round_rect(
         (x1 + radius, y2 - radius, 90),
         (x1 + radius, y1 + radius, 180),
     )
+    steps = 2 if PERFORMANCE_MODE else 4
     for cx, cy, start in corners:
-        for step in range(4):
-            angle = math.radians(start + step * 30)
+        for step in range(steps):
+            angle = math.radians(start + step * (60 if steps == 2 else 30))
             points.append((cx + radius * math.cos(angle), cy + radius * math.sin(angle)))
     if fill:
         canvas.create_polygon(points, fill=fill, outline="", smooth=True)
@@ -117,6 +136,12 @@ class GradientStrip(ctk.CTkFrame):
     def _paint(self) -> None:
         self.canvas.delete("all")
         width = max(10, self.canvas.winfo_width())
+        # Gradient coûteux désactivé en mode performance : bande unie.
+        if PERFORMANCE_MODE:
+            self.canvas.create_rectangle(
+                0, 0, width, 4, fill=tint(self.color, 0.75), outline=""
+            )
+            return
         steps = 40
         for index in range(steps):
             x = index * width / steps
@@ -166,12 +191,13 @@ class NeonGauge(ctk.CTkFrame):
         canvas.delete("all")
         size = self.size
         box = (8, 8, size - 8, size - 8)
-        # halo néon
-        for width, factor in ((16, 0.10), (12, 0.16)):
-            canvas.create_arc(
-                *box, start=135, extent=-(self.current / 100) * 270,
-                style="arc", width=width, outline=tint(self.color, factor),
-            )
+        # Halo néon supprimé en mode performance (dessin coûteux).
+        if not PERFORMANCE_MODE:
+            for width, factor in ((16, 0.10), (12, 0.16)):
+                canvas.create_arc(
+                    *box, start=135, extent=-(self.current / 100) * 270,
+                    style="arc", width=width, outline=tint(self.color, factor),
+                )
         canvas.create_arc(
             *box, start=135, extent=-270, style="arc", width=8,
             outline=tint(self.color, 0.16),
@@ -198,7 +224,7 @@ class MiniChart(ctk.CTkFrame):
         super().__init__(master, fg_color=background, corner_radius=8)
         self.color = color
         self.max_value = max_value
-        self.data: deque[float] = deque([0.0] * 48, maxlen=48)
+        self.data: deque[float] = deque([0.0] * chart_points(), maxlen=chart_points())
         self.canvas = tk.Canvas(
             self, height=height, bg=background, highlightthickness=0, bd=0
         )
@@ -206,6 +232,9 @@ class MiniChart(ctk.CTkFrame):
         self.bind("<Configure>", lambda _event: schedule_paint(self, self._paint, 120))
 
     def push(self, value: float) -> None:
+        target = chart_points()
+        if self.data.maxlen != target:
+            self.data = deque(list(self.data)[-target:], maxlen=target)
         self.data.append(float(value))
         schedule_paint(self, self._paint, 90)
 
@@ -246,20 +275,27 @@ class MiniChart(ctk.CTkFrame):
 class FreedChart(ctk.CTkFrame):
     """Cumul réel de l'espace libéré, alimenté par clean_history."""
 
-    def __init__(self, master, height: int = 116, max_points: int = 60) -> None:
+    def __init__(
+        self, master, height: int = 116, max_points: int = 60,
+        title: str = "ESPACE LIBÉRÉ  /  CUMUL RÉEL", empty_text: str | None = None,
+    ) -> None:
         super().__init__(
             master, fg_color=COLORS["panel"], corner_radius=12,
             border_width=1, border_color=COLORS["border"],
         )
         self.max_points = max_points
         self.points: list[dict] = []
+        self.empty_text = empty_text or (
+            "Aucun nettoyage enregistré pour le moment.\n"
+            "Le graphique se remplira après une opération réelle."
+        )
         self.grid_columnconfigure(0, weight=1)
 
         header = ctk.CTkFrame(self, fg_color="transparent")
         header.grid(row=0, column=0, sticky="ew", padx=12, pady=(8, 4))
         header.grid_columnconfigure(0, weight=1)
         ctk.CTkLabel(
-            header, text="ESPACE LIBÉRÉ  /  CUMUL RÉEL", font=FONT_TINY,
+            header, text=title, font=FONT_TINY,
             text_color=COLORS["text_muted"], anchor="w",
         ).grid(row=0, column=0, sticky="w")
         self.total_label = ctk.CTkLabel(
@@ -269,10 +305,7 @@ class FreedChart(ctk.CTkFrame):
 
         self.empty_label = ctk.CTkLabel(
             self,
-            text=(
-                "Aucun nettoyage enregistré pour le moment.\n"
-                "Le graphique se remplira après une opération réelle."
-            ),
+            text=self.empty_text,
             font=FONT_TINY, text_color=COLORS["text_muted"],
             justify="left", anchor="w", wraplength=300,
         )
@@ -287,11 +320,16 @@ class FreedChart(ctk.CTkFrame):
 
     def refresh(self) -> None:
         """Relit l'historique (jamais de valeurs fabriquées) et redessine."""
-        self.points = clean_history.cumulative_points()[-self.max_points:]
+        self.set_points(clean_history.cumulative_points()[-self.max_points:])
+
+    def set_points(self, points: list[dict]) -> None:
+        """Affiche une série réelle fournie par l'appelant (ex. 30 jours)."""
+        self.points = list(points)
         total = self.points[-1]["cumulative"] if self.points else 0
         self.total_label.configure(text=f"{format_size(total)} cumulés")
         if not self.points:
             self.canvas.grid_remove()
+            self.empty_label.configure(text=self.empty_text)
             self.empty_label.grid()
         else:
             self.empty_label.grid_remove()
