@@ -11,7 +11,7 @@ from pathlib import Path
 
 APP_NAME = "The Golden Clean"
 APP_TAGLINE = "The Golden Clean"
-VERSION = "5.7.0"
+VERSION = "5.8.0"
 AUTHOR = "Youssef"
 
 # Dépôt GitHub hébergeant les Releases de la version PC.
@@ -41,6 +41,7 @@ WIDGETS_FILE = APP_DATA / "widgets.json"
 SETTINGS_FILE = APP_DATA / "settings.json"
 SETTINGS_HISTORY_FILE = APP_DATA / "settings_history.json"
 FAVORITES_FILE = APP_DATA / "favorite_tasks.json"
+TASK_LABELS_FILE = APP_DATA / "task_labels.json"  # 5.8.0 — étiquettes locales
 PERMISSION_HISTORY_FILE = APP_DATA / "permission_history.json"
 CLEAN_HISTORY_FILE = APP_DATA / "clean_history.json"
 PROFILES_FILE = APP_DATA / "profiles.json"
@@ -81,6 +82,14 @@ UPDATE_HISTORY_LIMIT = 50             # entrées conservées dans l'historique l
 MAX_FAVORITE_TASKS = 200              # identifiants de tâches favoris conservés
 PERMISSION_HISTORY_LIMIT = 400        # événements conservés dans le journal local
 MAX_RELEASE_COMPARE = 2               # deux dernières releases affichées côte à côte
+
+# 5.8.0 — étiquettes, suggestions et commande vocale (bornes explicites)
+MAX_LABELLED_KEYS = 100               # tâches/catégories personnalisées au maximum
+MAX_LABEL_CHARS = 60                  # caractères d'un libellé personnalisé
+SUGGESTION_COUNT = 3                  # suggestions affichées, sans action automatique
+FREE_SPACE_LOW_RATIO = 0.10           # seuil d'espace libre signalé (dix pour cent)
+FREE_SPACE_LOW_BYTES = 5 * 1024**3    # et cinq Gio, pour les gros disques
+VOICE_TIMEOUT_SECONDS = 12            # une seule phrase, jamais d'écoute continue
 
 
 

@@ -23,7 +23,7 @@ from .utils import log
 
 UPDATE_DIR = config.APP_DATA / "updates"
 UPDATE_HISTORY_FILE = config.UPDATE_HISTORY_FILE
-USER_AGENT = "TheGoldenClean-Updater/5.7"
+USER_AGENT = "TheGoldenClean-Updater/5.8"
 
 API_TIMEOUT_SECONDS = 15
 DOWNLOAD_TIMEOUT_SECONDS = 180

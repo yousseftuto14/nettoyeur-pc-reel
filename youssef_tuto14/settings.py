@@ -32,6 +32,8 @@ DEFAULTS = {
     # 5.7.0 — accessibilité et sons discrets (jamais de télémétrie).
     "dyslexia_mode": False,      # police espacée, interlignage large, contraste doux
     "sound_enabled": True,       # sons courts de fin d'opération, désactivable
+    # 5.8.0 — densité compacte appliquée en place, sans rebuild ni déplacement.
+    "compact_mode": False,
     # 5.4.0 — ordre des cartes du tableau de bord (aucune carte ne peut disparaître)
     "dashboard_order": ["cpu", "ram", "gpu", "net"],
     # 5.4.0 — minuteur de session purement local (aucune action automatique)
@@ -287,6 +289,20 @@ def set_sound_enabled(enabled: bool) -> bool:
     value = bool(enabled)
     data = load()
     data["sound_enabled"] = value
+    save(data)
+    return value
+
+
+def get_compact_mode() -> bool:
+    """Densité compacte persistante (boutons resserrés, cibles conservées)."""
+    return bool(load().get("compact_mode", False))
+
+
+def set_compact_mode(enabled: bool) -> bool:
+    """Persiste la densité compacte et retourne son nouvel état."""
+    value = bool(enabled)
+    data = load()
+    data["compact_mode"] = value
     save(data)
     return value
 

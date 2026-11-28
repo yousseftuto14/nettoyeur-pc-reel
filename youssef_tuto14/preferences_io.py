@@ -1,8 +1,9 @@
 """Export / import des préférences utilisateur.
 
-Périmètre volontairement limité à quatre fichiers : settings.json,
-profiles.json, protected_apps.json et widgets.json. Le journal, les backups,
-l'historique de nettoyage et tout secret éventuel ne sont jamais exportés.
+Périmètre volontairement limité à cinq fichiers : settings.json,
+profiles.json, protected_apps.json, widgets.json et task_labels.json (5.8.0).
+Le journal, les backups, l'historique de nettoyage et tout secret éventuel ne
+sont jamais exportés.
 
 L'import valide strictement la structure, sauvegarde les fichiers actuels dans
 %APPDATA%\\The Golden Clean\\backups, puis écrit de façon atomique en fusionnant
@@ -38,6 +39,7 @@ FILES: dict[str, tuple[Path, type]] = {
     "profiles.json": (config.PROFILES_FILE, list),
     "protected_apps.json": (config.WHITELIST_FILE, list),
     "widgets.json": (config.WIDGETS_FILE, list),
+    "task_labels.json": (config.TASK_LABELS_FILE, dict),
 }
 
 _LOCK = threading.Lock()
@@ -75,8 +77,10 @@ def _check_scalar(value, key: str) -> None:
 
 
 def _check_mapping(value: dict, prefix: str, depth: int = 0) -> None:
-    if len(value) > MAX_NESTED_ITEMS:
-        raise ValueError(f"Trop d'entrées dans « {prefix} » ({MAX_NESTED_ITEMS} max).")
+    # Les étiquettes 5.8.0 peuvent contenir 34 tâches + 9 catégories + version.
+    limit = 80 if prefix == "task_labels.json" else MAX_NESTED_ITEMS
+    if len(value) > limit:
+        raise ValueError(f"Trop d'entrées dans « {prefix} » ({limit} max).")
     if depth > 3:
         raise ValueError(f"Imbrication trop profonde dans « {prefix} ».")
     for key, item in value.items():

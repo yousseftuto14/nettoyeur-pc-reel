@@ -244,6 +244,18 @@ TRANSLATIONS: dict[str, str] = {
     "RELEASE 1": "الإصدار 1",
     "RELEASE 2": "الإصدار 2",
     "OUVRIR LE LIEN DIRECT": "فتح الرابط المباشر",
+    # 5.8.0 — suggestions, densité, étiquettes, voix, assistant de mise à jour
+    "SUGGESTIONS CONTEXTUELLES": "اقتراحات سياقية",
+    "ACTUALISER LES SUGGESTIONS": "تحديث الاقتراحات",
+    "MODE COMPACT": "وضع مضغوط",
+    "MODE COMPACT : ON  (clic = OFF)": "وضع مضغوط : تشغيل (انقر للإيقاف)",
+    "MODE COMPACT : OFF  (clic = ON)": "وضع مضغوط : إيقاف (انقر للتشغيل)",
+    "PERSONNALISER LES ÉTIQUETTES": "تخصيص التسميات",
+    "ÉCOUTER": "استمع",
+    "ASSISTANT MISE À JOUR": "مساعد التحديث",
+    "ACTUALISER LES RELEASES": "تحديث الإصدارات",
+    "OUVRIR LES RELEASES GITHUB": "فتح إصدارات GitHub",
+    "VOIR LA CLÉ PUBLIQUE": "عرض المفتاح العام",
 }
 
 _LISTENERS: list = []

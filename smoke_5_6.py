@@ -1,4 +1,4 @@
-"""Smoke tests 5.7.0 — non-régression 5.6.0 (signature GPG, fond photo, updater).
+"""Smoke tests 5.8.0 — non-régression 5.6.0 (signature GPG, fond photo, updater).
 
 Aucun réseau réel : ``urlopen`` est remplacé par une réponse en mémoire.
 Aucune télémétrie : APPDATA est redirigé vers un dossier temporaire.
@@ -71,11 +71,11 @@ class FakeResponse:
 REAL_URLopen = urllib.request.urlopen
 
 # ---------------------------------------------------------------------------
-section("1. Version 5.7.0 et identifiants inchangés")
-check("config.VERSION", config.VERSION == "5.7.0", config.VERSION)
-check("version.VERSION", version.VERSION == "5.7.0", version.VERSION)
-check("__version__", __version__ == "5.7.0", __version__)
-check("installer.VERSION", installer.VERSION == "5.7.0", installer.VERSION)
+section("1. Version 5.8.0 et identifiants inchangés")
+check("config.VERSION", config.VERSION == "5.8.0", config.VERSION)
+check("version.VERSION", version.VERSION == "5.8.0", version.VERSION)
+check("__version__", __version__ == "5.8.0", __version__)
+check("installer.VERSION", installer.VERSION == "5.8.0", installer.VERSION)
 check("espace de noms conservé", (ROOT / "youssef_tuto14" / "__init__.py").is_file())
 check("dépôt conservé", config.GITHUB_REPO == "yousseftuto14/the-golden-clean")
 check("clé registre conservée", "TheGoldenClean" in (ROOT / "youssef_tuto14" / "startup.py").read_text(encoding="utf-8"))
@@ -136,7 +136,7 @@ size = len(payload)
 digest = hashlib.sha256(payload).hexdigest()
 url = (
     "https://github.com/yousseftuto14/the-golden-clean/releases/download/"
-    "v5.8.0/Installateur%20The%20Golden%20Clean.exe"
+    "v5.9.0/Installateur%20The%20Golden%20Clean.exe"
 )
 
 
@@ -149,8 +149,8 @@ def release_json(**overrides):
     }
     asset.update(overrides.pop("asset", {}))
     data = {
-        "tag_name": "v5.8.0", "draft": False, "prerelease": False,
-        "body": "Notes", "html_url": "https://github.com/yousseftuto14/the-golden-clean/releases/tag/v5.8.0",
+        "tag_name": "v5.9.0", "draft": False, "prerelease": False,
+        "body": "Notes", "html_url": "https://github.com/yousseftuto14/the-golden-clean/releases/tag/v5.9.0",
         "assets": [asset],
     }
     data.update(overrides)
@@ -159,14 +159,14 @@ def release_json(**overrides):
 
 urllib.request.urlopen = lambda request, timeout=None: FakeResponse(release_json())
 stable = updater.check_latest()
-check("release stable acceptée", stable is not None and stable["version"] == "5.8.0")
+check("release stable acceptée", stable is not None and stable["version"] == "5.9.0")
 check("taille réelle conservée", bool(stable) and stable["size"] == size)
 check("SHA-256 extrait", bool(stable) and stable["sha256"] == digest)
 urllib.request.urlopen = lambda request, timeout=None: FakeResponse(release_json(prerelease=True))
 check("pré-release refusée", updater.check_latest() is None)
 urllib.request.urlopen = lambda request, timeout=None: FakeResponse(release_json(draft=True))
 check("draft refusé", updater.check_latest() is None)
-urllib.request.urlopen = lambda request, timeout=None: FakeResponse(release_json(tag_name="v5.8.0-beta.1"))
+urllib.request.urlopen = lambda request, timeout=None: FakeResponse(release_json(tag_name="v5.9.0-beta.1"))
 check("bêta refusée", updater.check_latest() is None)
 urllib.request.urlopen = lambda request, timeout=None: FakeResponse(release_json(asset={"digest": ""}))
 check("SHA-256 absent refusé", updater.check_latest() is None)
@@ -174,7 +174,7 @@ urllib.request.urlopen = lambda request, timeout=None: FakeResponse(
     release_json(asset={"browser_download_url": "http://example.test/a.exe"})
 )
 check("HTTP non sécurisé refusé", updater.check_latest() is None)
-check("stable > bêta à tronc égal", updater._version_key("5.7.0") > updater._version_key("5.7.0-beta.1"))
+check("stable > bêta à tronc égal", updater._version_key("5.8.0") > updater._version_key("5.8.0-beta.1"))
 try:
     updater._safe_asset_name("..\\evil.exe")
     check("traversée refusée", False)

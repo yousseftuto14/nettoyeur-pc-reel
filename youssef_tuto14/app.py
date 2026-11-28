@@ -28,12 +28,12 @@ from types import SimpleNamespace
 import customtkinter as ctk
 
 from . import (
-    benchmark, cleaner, clean_history, clean_profiles, config, desktop_widgets,
+    benchmark, cleaner, clean_history, clean_profiles, compact, config, desktop_widgets,
     dyslexia, duplicates, favorites, file_filters, folder_compare, global_search,
     html_report, i18n, lan_sync, monitor, notifications, permission_log,
     preferences_io, processes, protection, recycle_bin, release_signing, session_timer,
-    settings, settings_history, sound, startup, storage, theme, tree_browser, updater,
-    usb_scan, utils, version_history,
+    settings, settings_history, sound, startup, storage, suggestions, task_labels,
+    theme, tree_browser, updater, usb_scan, utils, version_history, voice,
 )
 from .config import COLORS
 from . import modernui
@@ -505,6 +505,7 @@ class TheGoldenCleanApp(ctk.CTk):
         self.language = settings.get_language()  # français par défaut
         self.dyslexia_mode = settings.get_dyslexia_mode()
         self.sound_enabled = settings.get_sound_enabled()
+        self.compact_mode = settings.get_compact_mode()
         self.performance_mode = settings.get_performance_mode()
         modernui.set_performance_mode(self.performance_mode)
         desktop_widgets.set_performance_mode(self.performance_mode)
@@ -559,6 +560,9 @@ class TheGoldenCleanApp(ctk.CTk):
         self.favorite_task_ids: list[str] = favorites.load(
             [task.id for task in cleaner.get_tasks()]
         )
+        self.suggestion_state: dict = {}
+        self.voice_busy = False
+        self.voice_status_text = ""
         self.cleaning_running = False
         self.clean_queue: queue.Queue = queue.Queue()
         self.selected_process = None
@@ -608,6 +612,10 @@ class TheGoldenCleanApp(ctk.CTk):
         self.release_compare_results: list[dict] = []
         self.release_compare_generation = 0
         self.release_compare_busy = False
+        self.update_assistant_results: list[dict] = []
+        self.update_assistant_generation = 0
+        self.update_assistant_busy = False
+        self.update_assistant_queue: queue.Queue = queue.Queue()
         self._pending_theme_rebuild = False
         self.assistant_window: ctk.CTkToplevel | None = None
         self.guide_waiting_result = False
@@ -669,6 +677,8 @@ class TheGoldenCleanApp(ctk.CTk):
         self._build_content()
         if self.dyslexia_mode:
             dyslexia.apply_to(self, force=True)  # avant la première apparition
+        if self.compact_mode:
+            compact.apply_to(self, force=True)  # en place, avant la première apparition
         self._apply_kiosk_state()
         self._apply_photo_background()
         self.show_view("monitoring")
@@ -914,6 +924,7 @@ class TheGoldenCleanApp(ctk.CTk):
             self.tree_cancel.set()
         _refresh_font_constants()  # mêmes gardes, polices recalculées avant reconstruction
         dyslexia.clear()  #anciennes références de widgets : styles d'origine oubliés
+        compact.clear()  # 5.8.0 — idem pour la densité compacte
         # Ne détruire que la coquille : les Toplevel (widgets bureau) sont aussi
         # des enfants de la racine Tk et doivent être restaurés séparément.
         for name in ("sidebar", "content_root"):
@@ -938,6 +949,8 @@ class TheGoldenCleanApp(ctk.CTk):
         self._build_content()
         if self.dyslexia_mode:
             dyslexia.apply_to(self, force=True)
+        if self.compact_mode:
+            compact.apply_to(self, force=True)
         self._apply_kiosk_state()
         self._apply_photo_background()
         self.show_view(self.current_view)
@@ -951,6 +964,7 @@ class TheGoldenCleanApp(ctk.CTk):
             f"Interface reconstruite — apparence {theme.current_mode()}, "
             f"faible encre {'activée' if self.low_ink else 'désactivée'}, "
             f"contraste {'activé' if self.high_contrast else 'désactivé'}, "
+            f"compact {'activé' if self.compact_mode else 'désactivé'}, "
             f"langue {self.language}."
         )
 
@@ -1705,6 +1719,28 @@ class TheGoldenCleanApp(ctk.CTk):
         self.sound_enabled = settings.set_sound_enabled(not self.sound_enabled)
         self._refresh_sound_ui()
         log(f"Sons discrets : {'activés' if self.sound_enabled else 'désactivés'}.")
+
+    def _refresh_compact_ui(self) -> None:
+        button = getattr(self, "compact_button", None)
+        if self._alive(button):
+            button.configure(
+                text=(
+                    tr("MODE COMPACT : ON  (clic = OFF)")
+                    if self.compact_mode else tr("MODE COMPACT : OFF  (clic = ON)")
+                ),
+                fg_color=COLORS["accent"] if self.compact_mode else COLORS["panel_light"],
+                text_color=COLORS["bg"] if self.compact_mode else COLORS["text"],
+            )
+
+    def _toggle_compact(self) -> None:
+        """Densité compacte : styles appliqués en place, sans rebuild ni déplacement."""
+        self.compact_mode = settings.set_compact_mode(not self.compact_mode)
+        compact.apply_to(self, force=self.compact_mode)
+        self._refresh_compact_ui()
+        log(
+            f"Mode compact : {'activé' if self.compact_mode else 'désactivé'} "
+            "(sans reconstruction de l'interface)."
+        )
 
     def _toggle_language(self, lang: str) -> None:
         """Bascule FR/AR avec la même garde que les changements visuels."""
@@ -2477,6 +2513,7 @@ class TheGoldenCleanApp(ctk.CTk):
         self.high_contrast = settings.get_high_contrast()
         self.dyslexia_mode = settings.get_dyslexia_mode()
         self.sound_enabled = settings.get_sound_enabled()
+        self.compact_mode = settings.get_compact_mode()
         self.font_scale = settings.get_font_scale()
         self.custom_colors = settings.get_custom_colors()
         self.kiosk_mode = settings.get_kiosk_mode()
@@ -2491,6 +2528,7 @@ class TheGoldenCleanApp(ctk.CTk):
         desktop_widgets.set_performance_mode(self.performance_mode)
         desktop_widgets.set_high_contrast(self.high_contrast)
         self.favorite_task_ids = favorites.load([task.id for task in cleaner.get_tasks()])
+        self._refresh_suggestions()  # étiquettes importées reflétées immédiatement
         theme.apply_theme()  # reconstruction différée avec les mêmes gardes
         i18n.set_language(self.language)  # reconstruit aussi les libellés traduits
         messagebox.showinfo(
@@ -3002,7 +3040,7 @@ class TheGoldenCleanApp(ctk.CTk):
             border_width=1, border_color=COLORS["border"],
         )
         left.grid(row=0, column=0, sticky="nsew")
-        left.grid_rowconfigure(2, weight=1)
+        left.grid_rowconfigure(3, weight=1)
         controls = ctk.CTkFrame(left, fg_color="transparent")
         controls.grid(row=0, column=0, sticky="ew", padx=14, pady=12)
         ctk.CTkButton(
@@ -3021,6 +3059,13 @@ class TheGoldenCleanApp(ctk.CTk):
                 fg_color=COLORS["panel_light"], hover_color=COLORS["border"],
                 command=command,
             ).pack(side="left", padx=(0, 6))
+        self.labels_button = ctk.CTkButton(
+            controls, text=tr("PERSONNALISER LES ÉTIQUETTES"), height=28,
+            width=190, font=FONT_SMALL, anchor=rtl_anchor(),
+            fg_color=COLORS["panel_light"], hover_color=COLORS["border"],
+            text_color=COLORS["text"], command=self._open_label_dialog,
+        )
+        self.labels_button.pack(side="left", padx=(0, 6))
         ctk.CTkButton(
             controls, text="TOUT NETTOYER (SÛR)", height=28, font=FONT_SMALL,
             fg_color=tint(COLORS["accent"], 0.18), text_color=COLORS["accent"],
@@ -3051,8 +3096,44 @@ class TheGoldenCleanApp(ctk.CTk):
         )
         self.favorite_count_label.pack(side="right")
 
+        # 5.8.0 — suggestions contextuelles : données réelles, aucune action auto.
+        suggestion_card = ctk.CTkFrame(
+            left, fg_color=COLORS["panel_light"], corner_radius=10,
+            border_width=1, border_color=COLORS["border"],
+        )
+        suggestion_card.grid(row=2, column=0, sticky="ew", padx=14, pady=(0, 6))
+        suggestion_head = ctk.CTkFrame(suggestion_card, fg_color="transparent")
+        suggestion_head.pack(fill="x", padx=8, pady=(6, 2))
+        ctk.CTkLabel(
+            suggestion_head, text=tr("SUGGESTIONS CONTEXTUELLES"), font=FONT_H3,
+            text_color=COLORS["accent"], anchor=rtl_anchor(),
+        ).pack(side="left", padx=(0, 8))
+        ctk.CTkButton(
+            suggestion_head, text=tr("ACTUALISER LES SUGGESTIONS"), height=28,
+            width=180, font=FONT_SMALL, anchor=rtl_anchor(),
+            fg_color=COLORS["panel"], border_width=1, border_color=COLORS["border"],
+            text_color=COLORS["text"], command=self._refresh_suggestions,
+        ).pack(side="left", padx=(0, 6))
+        self.suggestion_select_button = ctk.CTkButton(
+            suggestion_head, text="COCHER (SÉLECTION SEULEMENT)", height=28,
+            width=190, font=FONT_SMALL, anchor=rtl_anchor(),
+            fg_color=COLORS["panel"], border_width=1, border_color=COLORS["border"],
+            text_color=COLORS["accent"], command=self._apply_suggestion_selection,
+        )
+        self.suggestion_select_button.pack(side="left")
+        attach_tooltip(
+            self.suggestion_select_button,
+            "Coche les cases des tâches suggérées : aucun nettoyage n'est lancé.",
+        )
+        self.suggestion_box = ctk.CTkTextbox(
+            suggestion_card, height=92, font=FONT_SMALL, wrap="word",
+            fg_color=COLORS["bg"], text_color=COLORS["text_muted"],
+        )
+        self.suggestion_box.pack(fill="x", padx=8, pady=(2, 8))
+        self.suggestion_box.configure(state="disabled")
+
         self.task_list = ctk.CTkScrollableFrame(left, fg_color="transparent")
-        self.task_list.grid(row=2, column=0, sticky="nsew", padx=8, pady=(0, 10))
+        self.task_list.grid(row=3, column=0, sticky="nsew", padx=8, pady=(0, 10))
 
         right = ctk.CTkFrame(
             parent, fg_color=COLORS["panel"], corner_radius=14,
@@ -3084,6 +3165,24 @@ class TheGoldenCleanApp(ctk.CTk):
             fg_color=COLORS["panel_light"], hover_color=COLORS["border"],
             command=self._estimate_sizes,
         ).pack(fill="x", padx=16, pady=(4, 6))
+
+        # 5.8.0 — push-to-talk : une phrase à la fois, jamais d'écoute continue.
+        voice_row = ctk.CTkFrame(right, fg_color="transparent")
+        voice_row.pack(fill="x", padx=16, pady=(2, 4))
+        self.voice_button = ctk.CTkButton(
+            voice_row, text=tr("ÉCOUTER"), height=32, width=110, font=FONT_SMALL,
+            fg_color=tint(COLORS["green"], 0.2), border_width=1,
+            border_color=tint(COLORS["green"], 0.45), text_color=COLORS["green"],
+            command=self._voice_listen,
+        )
+        self.voice_button.pack(side="left", padx=(0, 8))
+        self.voice_status = ctk.CTkLabel(
+            voice_row, text="", font=FONT_SMALL, wraplength=250,
+            text_color=COLORS["text_muted"], anchor="w", justify="left",
+        )
+        self.voice_status.pack(side="left", fill="x", expand=True)
+        attach_tooltip(self.voice_button, voice.COMMAND_HELP)
+        self._refresh_voice_ui()
 
         # Profils : seulement une sélection enregistrée, jamais un lancement.
         profile_card = ctk.CTkFrame(
@@ -3145,6 +3244,7 @@ class TheGoldenCleanApp(ctk.CTk):
         self.result_box.configure(state="disabled")
         self._populate_tasks()
         self._refresh_profiles()
+        self._refresh_suggestions()
 
     def _populate_tasks(self) -> None:
         """Affiche les favoris en haut, puis toutes les tâches (étoile incluse)."""
@@ -3204,8 +3304,9 @@ class TheGoldenCleanApp(ctk.CTk):
             checkbox_width=18, checkbox_height=18,
             fg_color=COLORS["accent"], hover_color=tint(COLORS["accent"], 0.7),
         ).pack(side="left")
+        display_name, _label_color = task_labels.label_for(task)
         ctk.CTkLabel(
-            top, text=task.name, font=FONT_BODY,
+            top, text=display_name, font=FONT_BODY,
             text_color=COLORS["text"], anchor="w",
         ).pack(side="left", padx=(6, 0))
         badge = "ADMIN" if task.requires_admin else ("OPT." if task.caution else "")
@@ -3219,9 +3320,12 @@ class TheGoldenCleanApp(ctk.CTk):
             text_color=COLORS["text_muted"], anchor="w", justify="left",
         ).pack(fill="x", padx=62, pady=(1, 0))
         if show_size:
+            category_name, category_color = task_labels.category_for(
+                task.category, COLORS[CATEGORY_ROLES.get(task.category, "accent")]
+            )
             size_label = ctk.CTkLabel(
-                row, text=task.category, font=FONT_SMALL,
-                text_color=COLORS[CATEGORY_ROLES.get(task.category, "accent")], anchor="w",
+                row, text=category_name, font=FONT_SMALL,
+                text_color=category_color, anchor="w",
             )
             size_label.pack(fill="x", padx=62, pady=(1, 8))
             self.task_size_labels[task.id] = size_label
@@ -3233,6 +3337,9 @@ class TheGoldenCleanApp(ctk.CTk):
         self.favorite_task_ids = favorites.load(known_ids)
         log(f"Favori de nettoyage {'ajouté' if added else 'retiré'} : {task_id}")
         self._populate_tasks()
+        if self.compact_mode:
+            compact.apply_to(self, force=True)
+        self._refresh_suggestions()
 
     def _select_favorites(self, selected: bool) -> None:
         """Coche ou décoche UNIQUEMENT les tâches favorites."""
@@ -3258,6 +3365,291 @@ class TheGoldenCleanApp(ctk.CTk):
                 variable.set(
                     False if none else (task.enabled_by_default if default_only else True)
                 )
+
+    # ------------------------------------------------------------------
+    # 5.8.0 — suggestions contextuelles : aucune action automatique.
+    # ------------------------------------------------------------------
+    def _refresh_suggestions(self) -> None:
+        box = getattr(self, "suggestion_box", None)
+        if not self._alive(box):
+            return
+        tasks = cleaner.get_tasks()
+        state = suggestions.build(tasks, self.favorite_task_ids)
+        self.suggestion_state = state
+        lines = [suggestions.summary_text(state), ""]
+        for item in state["suggestions"]:
+            lines.append(f"• {item['name']} — {item['reason']}")
+        if not state["suggestions"]:
+            lines.append("Aucune suggestion calculable à partir des données disponibles.")
+        box.configure(state="normal")
+        box.delete("1.0", "end")
+        box.insert("1.0", "\n".join(lines))
+        box.configure(state="disabled")
+        button = getattr(self, "suggestion_select_button", None)
+        if self._alive(button):
+            button.configure(state="normal" if state["suggestions"] else "disabled")
+
+    def _apply_suggestion_selection(self) -> None:
+        """Coche les suggestions : aucune tâche n'est exécutée ici."""
+        if self.cleaning_running:
+            messagebox.showinfo("Occupé", "Nettoyage en cours : sélection impossible.", parent=self)
+            return
+        items = self.suggestion_state.get("suggestions", [])
+        count = 0
+        for item in items:
+            variable = self.cleaning_vars.get(str(item.get("task_id", "")))
+            if variable is not None:
+                variable.set(True)
+                count += 1
+        status = getattr(self, "clean_status", None)
+        if self._alive(status):
+            status.configure(text=f"{count} suggestion(s) cochée(s) — aucun nettoyage lancé.")
+        log(f"Sélection de {count} suggestion(s) : aucune action automatique.", "DEBUG")
+
+    # ------------------------------------------------------------------
+    # 5.8.0 — étiquettes : nom/couleur d'affichage, identifiants inchangés.
+    # ------------------------------------------------------------------
+    def _open_label_dialog(self) -> None:
+        existing = getattr(self, "label_dialog", None)
+        if self._alive(existing):
+            try:
+                existing.destroy()
+            except Exception:
+                pass
+        tasks = cleaner.get_tasks()
+        known_ids = [task.id for task in tasks]
+        categories = list(dict.fromkeys(task.category for task in tasks))
+        keys = (
+            [task_labels.key_for_task(item) for item in self.favorite_task_ids]
+            + known_ids
+            + [task_labels.key_for_category(item) for item in categories]
+        )
+        keys = list(dict.fromkeys(key for key in keys if key))
+
+        dialog = ctk.CTkToplevel(self)
+        self.label_dialog = dialog
+        dialog.title("Étiquettes personnalisées")
+        dialog.geometry("540x430")
+        dialog.resizable(False, False)
+        dialog.transient(self)
+        dialog.grab_set()
+        ctk.CTkLabel(
+            dialog, text="Nom et couleur d'affichage uniquement",
+            font=FONT_H3, text_color=COLORS["text"],
+        ).pack(pady=(18, 6))
+        ctk.CTkLabel(
+            dialog,
+            text="Les identifiants techniques, les chemins et la whitelist "
+                 "restent inchangés. Couleur au format #RRGGBB.",
+            font=FONT_SMALL, text_color=COLORS["text_muted"], wraplength=480,
+            justify=rtl_justify(), anchor=rtl_anchor(),
+        ).pack(pady=(0, 10))
+
+        selected_key = ctk.StringVar(value=keys[0] if keys else "")
+        name_var = ctk.StringVar(value="")
+        color_var = ctk.StringVar(value="")
+        status_var = ctk.StringVar(value="Sélectionne une tâche ou une catégorie.")
+        ctk.CTkLabel(dialog, text="TÂCHE OU CATÉGORIE", font=FONT_SMALL,
+                     text_color=COLORS["text"]).pack(anchor="w", padx=24)
+        choice = ctk.CTkComboBox(
+            dialog, variable=selected_key, values=keys, width=470, height=32,
+            font=FONT_SMALL, state="readonly",
+        )
+        choice.pack(padx=24, pady=(2, 10))
+
+        def load_selection(*_args) -> None:
+            entry = task_labels.load(known_ids, categories).get(selected_key.get(), {})
+            name_var.set(str(entry.get("name", "")))
+            color_var.set(str(entry.get("color", "")))
+            preview.configure(fg_color=entry.get("color") or COLORS["panel_light"])
+            status_var.set(f"Clé d'affichage : {selected_key.get()}")
+
+        choice.configure(command=load_selection)
+        ctk.CTkLabel(dialog, text="NOM AFFICHÉ", font=FONT_SMALL,
+                     text_color=COLORS["text"]).pack(anchor="w", padx=24)
+        ctk.CTkEntry(
+            dialog, textvariable=name_var, width=470, height=32, font=FONT_SMALL,
+            placeholder_text=f"{config.MAX_LABEL_CHARS} caractères maximum",
+        ).pack(padx=24, pady=(2, 10))
+        ctk.CTkLabel(dialog, text="COULEUR #RRGGBB", font=FONT_SMALL,
+                     text_color=COLORS["text"]).pack(anchor="w", padx=24)
+        color_row = ctk.CTkFrame(dialog, fg_color="transparent")
+        color_row.pack(fill="x", padx=24)
+        preview = ctk.CTkButton(
+            color_row, text="APERÇU", width=110, height=32, font=FONT_SMALL,
+            fg_color=COLORS["panel_light"], text_color=COLORS["text"],
+            command=lambda: _pick_color(),
+        )
+        preview.pack(side="left", padx=(0, 8))
+        ctk.CTkEntry(
+            color_row, textvariable=color_var, width=200, height=32,
+            font=FONT_SMALL, placeholder_text="#B78000",
+        ).pack(side="left")
+
+        def _refresh_preview(*_args) -> None:
+            color = task_labels.normalize_color(color_var.get())
+            preview.configure(fg_color=color or COLORS["panel_light"])
+
+        def _pick_color() -> None:
+            chosen = colorchooser.askcolor(
+                parent=dialog, title="Couleur de l'étiquette",
+                initialcolor=task_labels.normalize_color(color_var.get()) or COLORS["accent"],
+            )
+            if chosen and chosen[1]:
+                color_var.set(str(chosen[1]))
+                _refresh_preview()
+
+        color_var.trace_add("write", _refresh_preview)
+
+        def _save() -> None:
+            key = selected_key.get()
+            saved = task_labels.set_label(
+                key, name_var.get(), color_var.get(), known_ids, categories
+            )
+            if key not in saved:
+                messagebox.showwarning(
+                    "Étiquette invalide",
+                    "Nom ou couleur refusé : utilise au plus "
+                    f"{config.MAX_LABEL_CHARS} caractères sans balise ni chemin, "
+                    "et une couleur #RRGGBB valide.",
+                    parent=dialog,
+                )
+                return
+            self._populate_tasks()
+            self._refresh_suggestions()
+            if self.compact_mode:
+                compact.apply_to(self, force=True)
+            status_var.set(f"Étiquette enregistrée pour {key}.")
+            log(f"Étiquette personnalisée enregistrée pour {key}.")
+
+        def _reset() -> None:
+            task_labels.clear_label(selected_key.get(), known_ids, categories)
+            load_selection()
+            self._populate_tasks()
+            self._refresh_suggestions()
+            if self.compact_mode:
+                compact.apply_to(self, force=True)
+            status_var.set(f"Étiquette d'origine rétablie pour {selected_key.get()}.")
+
+        buttons = ctk.CTkFrame(dialog, fg_color="transparent")
+        buttons.pack(pady=(14, 4))
+        for label, command in (
+            ("ENREGISTRER", _save), ("RÉINITIALISER", _reset),
+            (tr("ANNULER"), dialog.destroy),
+        ):
+            ctk.CTkButton(
+                buttons, text=label, width=150, height=34, font=FONT_SMALL,
+                command=command,
+            ).pack(side="left", padx=(0, 8))
+        ctk.CTkLabel(dialog, textvariable=status_var, font=FONT_SMALL,
+                     text_color=COLORS["text_muted"], wraplength=480).pack(pady=(6, 12))
+        load_selection()
+
+    # ------------------------------------------------------------------
+    # 5.8.0 — commandes vocales : une phrase par clic, confirmation obligatoire.
+    # ------------------------------------------------------------------
+    def _refresh_voice_ui(self) -> None:
+        button = getattr(self, "voice_button", None)
+        status = getattr(self, "voice_status", None)
+        if not self._alive(button):
+            return
+        available = voice.recognition_available()
+        button.configure(state="normal" if available and not self.voice_busy else "disabled")
+        if self._alive(status):
+            status.configure(text=(
+                self.voice_status_text or voice.COMMAND_HELP
+            ) if available else (
+                "Reconnaissance vocale indisponible : System.Speech ou moteur vocal "
+                "absent. Bouton désactivé ; le clavier reste utilisable."
+            ))
+
+    def _voice_listen(self) -> None:
+        if self.voice_busy:
+            return
+        if not voice.recognition_available():
+            self.voice_status_text = (
+                "Reconnaissance vocale indisponible sur cet appareil (aucun micro lu)."
+            )
+            self._refresh_voice_ui()
+            return
+        self.voice_busy = True
+        self.voice_status_text = "Écoute en cours : prononce une seule commande…"
+        self._refresh_voice_ui()
+
+        def worker() -> None:
+            text, error = voice.transcribe_once()
+            try:
+                self.after(0, lambda: self._voice_finish(text, error))
+            except Exception:
+                pass
+
+        threading.Thread(target=worker, daemon=True, name="tgc-voice").start()
+
+    def _voice_finish(self, text: str, error: str) -> None:
+        self.voice_busy = False
+        command = voice.parse_command(text) if not error else {"action": "unknown", "detail": error}
+        if error:
+            self.voice_status_text = error
+            log(f"Commande vocale : {error}", "WARNING")
+            self._refresh_voice_ui()
+            return
+        heard = str(command.get("heard", ""))
+        self.voice_status_text = f"Compris : « {heard} » — {command.get('detail', '')}."
+        action = command.get("action")
+        if action == "stop":
+            self.voice_status_text = "Écoute arrêtée. Aucune action lancée."
+        elif action == "list_tasks":
+            tasks = cleaner.get_tasks()
+            labels = [
+                f"{task_labels.label_for(task)[0]}{' ✓' if self.cleaning_vars.get(task.id) and self.cleaning_vars[task.id].get() else ''}"
+                for task in tasks[:12]
+            ]
+            self.voice_status_text += (
+                f" Tâches : {', '.join(labels)}"
+                + (f" … et {len(tasks) - len(labels)} autre(s)." if len(tasks) > len(labels) else ".")
+            )
+        elif action == "analyze":
+            self._estimate_sizes()
+            self.voice_status_text += " Analyse en lecture seule lancée."
+        elif action == "clean_cache":
+            self._voice_confirm_cache()
+        else:
+            self.voice_status_text += " Commande non reconnue ; rien n'a été lancé."
+        log(f"Commande vocale reçue : {action} (aucune action automatique).", "DEBUG")
+        self._refresh_voice_ui()
+
+    def _voice_confirm_cache(self) -> None:
+        """Résumé exact puis confirmation explicite avant tout nettoyage vocal."""
+        if self.cleaning_running:
+            self.voice_status_text = (
+                "Nettoyage déjà en cours : aucune action vocale supplémentaire."
+            )
+            return
+        tasks = cleaner.get_tasks()
+        selected = [task for task in tasks if task.id in voice.cache_task_ids(tasks)]
+        if not selected:
+            self.voice_status_text = (
+                "Aucune tâche de cache sûre disponible : aucun nettoyage lancé."
+            )
+            return
+        summary = "\n".join(
+            f"• {task_labels.label_for(task)[0]} "
+            f"(catégorie {task_labels.category_for(task.category)[0]})"
+            for task in selected
+        )
+        detail = (
+            f"Commande comprise : nettoyer le cache.\n\nRésumé exact :\n{summary}\n\n"
+            f"Total : {len(selected)} tâche(s). Aucune taille n'est estimée dans ce résumé.\n"
+            "Les fichiers verrouillés sont ignorés, la sécurité Windows est intacte.\n\n"
+            "Nettoyer exactement ces tâches ?"
+        )
+        if messagebox.askyesno("Commande vocale — confirmation", detail, parent=self):
+            self._start_cleaning(selected)
+            self.voice_status_text = (
+                f"Nettoyage confirmé : {len(selected)} tâche(s) lancée(s)."
+            )
+        else:
+            self.voice_status_text = "Nettoyage refusé : aucune tâche lancée."
 
     # ------------------------------------------------------------------
     # Profils personnalisés : sélection uniquement, jamais d'exécution auto.
@@ -7568,6 +7960,76 @@ class TheGoldenCleanApp(ctk.CTk):
         self._refresh_photo_ui()
         self._refresh_update_history()
 
+        # 5.8.0 — assistant de mise à jour : guide honnête + données réelles.
+        ctk.CTkLabel(
+            card, text=tr("ASSISTANT MISE À JOUR"), font=FONT_H2,
+            text_color=COLORS["text"], anchor=rtl_anchor(), justify=rtl_justify(),
+        ).pack(pady=(20, 6))
+        guide_box = ctk.CTkTextbox(
+            card, height=132, font=FONT_SMALL, wrap="word",
+            fg_color=COLORS["bg"], text_color=COLORS["text"],
+            border_width=1, border_color=COLORS["border"], corner_radius=10,
+        )
+        guide_box.pack(fill="x", padx=20, pady=(0, 8))
+        guide_box.insert(
+            "1.0",
+            "Procédure stable (aucune bêta) :\n"
+            "1. Vérification de l'API publique GitHub en HTTPS, dépôt "
+            f"{config.GITHUB_REPO}.\n"
+            "2. Seules les releases stables sont acceptées ; taille et SHA-256 sont "
+            "vérifiés avant téléchargement, puis avant lancement de l'installateur.\n"
+            "3. Vérification GPG automatique : NON effectuée par l'application. "
+            "Importe la clé publique puis exécute gpg --verify toi-même.\n"
+            "4. Deux consentements explicites sont demandés : téléchargement, puis "
+            "installation. Aucun téléchargement ni installation automatique.\n"
+            "5. L'installation demande l'élévation UAC via Windows et peut être "
+            "annulée. Zéro télémétrie.",
+        )
+        guide_box.configure(state="disabled")
+        self.update_assistant_status = ctk.CTkLabel(
+            card, text="Releases non chargées : clique sur ACTUALISER LES RELEASES.",
+            font=FONT_SMALL, text_color=COLORS["text_muted"],
+            anchor=rtl_anchor(), justify=rtl_justify(), wraplength=680,
+        )
+        self.update_assistant_status.pack(pady=(0, 6))
+        assistant_row = ctk.CTkFrame(card, fg_color="transparent")
+        assistant_row.pack(fill="x", padx=20)
+        self.update_assistant_boxes: dict[int, ctk.CTkTextbox] = {}
+        for index in range(config.MAX_RELEASE_COMPARE):
+            box = ctk.CTkTextbox(
+                assistant_row, width=330, height=170, font=FONT_SMALL, wrap="word",
+                fg_color=COLORS["bg"], text_color=COLORS["text_muted"],
+                border_width=1, border_color=COLORS["border"], corner_radius=10,
+            )
+            box.grid(row=0, column=index, sticky="nsew", padx=(0, 8))
+            assistant_row.grid_columnconfigure(index, weight=1)
+            box.insert("1.0", "Aucune release chargée.")
+            box.configure(state="disabled")
+            self.update_assistant_boxes[index] = box
+        assistant_buttons = ctk.CTkFrame(card, fg_color="transparent")
+        assistant_buttons.pack(fill="x", padx=20, pady=(8, 12))
+        self.update_assistant_button = ctk.CTkButton(
+            assistant_buttons, text=tr("ACTUALISER LES RELEASES"), height=34,
+            width=180, font=FONT_SMALL, anchor=rtl_anchor(),
+            fg_color=COLORS["accent"], hover_color=COLORS["accent_hover"],
+            text_color=COLORS["bg"], command=self._refresh_update_assistant,
+        )
+        self.update_assistant_button.pack(side="left", padx=(0, 8))
+        ctk.CTkButton(
+            assistant_buttons, text=tr("OUVRIR LES RELEASES GITHUB"), height=34,
+            width=200, font=FONT_SMALL, anchor=rtl_anchor(),
+            fg_color=COLORS["panel_light"], border_width=1,
+            border_color=COLORS["border"], text_color=COLORS["text"],
+            command=self._open_releases_page,
+        ).pack(side="left", padx=(0, 8))
+        ctk.CTkButton(
+            assistant_buttons, text=tr("VOIR LA CLÉ PUBLIQUE"), height=34,
+            width=180, font=FONT_SMALL, anchor=rtl_anchor(),
+            fg_color=COLORS["panel_light"], border_width=1,
+            border_color=COLORS["border"], text_color=COLORS["text"],
+            command=self._open_public_key,
+        ).pack(side="left")
+
         ctk.CTkLabel(
             card, text="APPARENCE", font=FONT_H2, text_color=COLORS["text"]
         ).pack(pady=(22, 8))
@@ -7815,6 +8277,31 @@ class TheGoldenCleanApp(ctk.CTk):
             justify=rtl_justify(), anchor=rtl_anchor(),
         ).pack(pady=(0, 12))
 
+        # 5.8.0 — densité compacte appliquée en place, sans rebuild ni décalage.
+        self.compact_button = ctk.CTkButton(
+            card, text="", height=36, width=260, font=FONT_BODY,
+            anchor=rtl_anchor(), corner_radius=10,
+            command=self._toggle_compact,
+        )
+        self.compact_button.pack(pady=(0, 4))
+        self._refresh_compact_ui()
+        attach_tooltip(
+            self.compact_button,
+            "Boutons et grands titres resserrés, cibles gardées à 30 px minimum. "
+            "Aucune reconstruction ni déplacement de conteneur.",
+        )
+        ctk.CTkLabel(
+            card,
+            text=(
+                "Mode compact : boutons et titres resserrés sur place, cibles tactiles "
+                "et clavier conservées (30 px minimum). Aucun déplacement de frame, "
+                "aucun rebuild ; compatible avec les 4 thèmes, FR/AR, contraste élevé "
+                "et mode dyslexie."
+            ),
+            font=FONT_SMALL, text_color=COLORS["text_muted"], wraplength=680,
+            justify=rtl_justify(), anchor=rtl_anchor(),
+        ).pack(pady=(0, 12))
+
         ctk.CTkLabel(
             card, text=tr("LANGUE"), font=FONT_H3, text_color=COLORS["text"]
         ).pack(pady=(4, 6))
@@ -7863,9 +8350,10 @@ class TheGoldenCleanApp(ctk.CTk):
         ).pack(side="left")
         ctk.CTkLabel(
             card,
-            text="Export : préférences, profils, applications protégées et widgets, "
-                 "signés HMAC avec clé locale non exportée. Journal, backups et secrets "
-                 "exclus. Import non signé soumis à confirmation explicite.",
+            text="Export : préférences, profils, applications protégées, widgets et "
+                 "étiquettes personnalisées, signés HMAC avec clé locale non exportée. "
+                 "Journal, backups et secrets exclus. Import non signé soumis à "
+                 "confirmation explicite.",
             font=FONT_SMALL, text_color=COLORS["text_muted"],
             justify="left", anchor="w",
         ).pack(pady=(0, 8))
@@ -8001,6 +8489,91 @@ class TheGoldenCleanApp(ctk.CTk):
                     "normal" if index < len(releases)
                     and str(releases[index].get("download_url") or "") else "disabled"
                 ))
+
+    # ------------------------------------------------------------------
+    # 5.8.0 — assistant de mise à jour (À propos) : données GitHub réelles.
+    # ------------------------------------------------------------------
+    def _release_assistant_text(self, release: dict | None) -> str:
+        """Release réelle + rappel explicite que GPG n'est pas vérifié ici."""
+        if not release:
+            return "Aucune release récupérée (réseau indisponible ou liste vide)."
+        return self._release_compare_text(release) + (
+            "\n\nGPG : aucune vérification automatique dans l'application. "
+            "Empreinte publique à contrôler manuellement : "
+            f"{config.GPG_FINGERPRINT}."
+        )
+
+    def _refresh_update_assistant(self) -> None:
+        """Lit les deux dernières releases stables hors du thread UI."""
+        if self.update_assistant_busy:
+            return
+        self.update_assistant_busy = True
+        self.update_assistant_generation += 1
+        generation = self.update_assistant_generation
+        status = getattr(self, "update_assistant_status", None)
+        if self._alive(status):
+            status.configure(text="Lecture de l'API GitHub en cours…")
+        button = getattr(self, "update_assistant_button", None)
+        if self._alive(button):
+            button.configure(state="disabled")
+
+        def worker() -> None:
+            try:
+                releases = updater.fetch_recent_releases()
+            except Exception as exc:
+                log(f"Assistant mise à jour : échec ({exc})", "WARNING")
+                releases = []
+            # Aucun appel Tk depuis le thread : le résultat est repassé par une
+            # file lue sur le thread UI, comme pour le nettoyage.
+            self.update_assistant_queue.put((generation, releases))
+
+        threading.Thread(target=worker, daemon=True, name="tgc-update-assistant").start()
+        self.after(60, self._poll_update_assistant)
+
+    def _poll_update_assistant(self) -> None:
+        """Relit la file sur le thread UI, sans appel Tk depuis le worker."""
+        try:
+            generation, releases = self.update_assistant_queue.get_nowait()
+        except queue.Empty:
+            if self.update_assistant_busy and self.winfo_exists():
+                self.after(60, self._poll_update_assistant)
+            return
+        self._finish_update_assistant(releases, generation)
+
+    def _finish_update_assistant(self, releases: list[dict], generation: int) -> None:
+        """Affiche uniquement les valeurs réellement reçues de l'API GitHub."""
+        if generation != self.update_assistant_generation:
+            return
+        self.update_assistant_busy = False
+        self.update_assistant_results = list(releases or [])
+        button = getattr(self, "update_assistant_button", None)
+        if self._alive(button):
+            button.configure(state="normal")
+        status = getattr(self, "update_assistant_status", None)
+        if self._alive(status):
+            status.configure(
+                text=(
+                    f"{len(releases)} release(s) stable(s) lue(s) sur GitHub. "
+                    "Tailles et SHA-256 affichés tels que fournis par l'API."
+                    if releases else
+                    "Aucune release stable lue : réseau indisponible ou liste vide. "
+                    "Aucune valeur n'est inventée."
+                )
+            )
+        for index, box in getattr(self, "update_assistant_boxes", {}).items():
+            if not self._alive(box):
+                continue
+            box.configure(state="normal")
+            box.delete("1.0", "end")
+            release = self.update_assistant_results[index] if index < len(self.update_assistant_results) else None
+            box.insert("1.0", self._release_assistant_text(release))
+            box.configure(state="disabled")
+
+    def _open_releases_page(self) -> None:
+        """Ouvre la page publique des releases du dépôt configuré."""
+        url = f"https://github.com/{config.GITHUB_REPO}/releases"
+        webbrowser.open_new_tab(url)
+        log(f"Page des releases ouverte : {url}")
 
     def _open_release_link(self, index: int) -> None:
         """Ouvre le lien direct réel fourni par GitHub (jamais une URL inventée)."""
@@ -8323,7 +8896,7 @@ class TheGoldenCleanApp(ctk.CTk):
         if not _dev_semver_ok(pc_new) or not _dev_semver_ok(android_new):
             messagebox.showerror(
                 "Versions",
-                "Utilise une version stable au format X.Y.Z (ex. 5.7.0).\n"
+                "Utilise une version stable au format X.Y.Z (ex. 5.8.0).\n"
                 "Aucun suffixe bêta / rc n'est accepté.",
                 parent=self,
             )
@@ -8734,7 +9307,7 @@ class TheGoldenCleanApp(ctk.CTk):
         ).pack(side="left")
         ctk.CTkEntry(
             version_row, textvariable=self.dev_pc_next_var, width=110, height=34,
-            font=FONT_SMALL, placeholder_text="5.7.0",
+            font=FONT_SMALL, placeholder_text="5.8.0",
         ).pack(side="left", padx=(6, 14))
         ctk.CTkLabel(
             version_row, text="ANDROID", font=FONT_SMALL, text_color=COLORS["text_muted"]
