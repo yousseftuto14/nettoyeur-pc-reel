@@ -18,7 +18,7 @@ import customtkinter as ctk
 import winreg
 
 APP_NAME = "Youssef Tuto14"
-VERSION = "4.2.1"
+VERSION = "4.3.0"
 PUBLISHER = "Youssef Tuto14 (YOU2SEF TU TO 14)"
 UNINSTALL_KEY = r"Software\Microsoft\Windows\CurrentVersion\Uninstall\YoussefTuto14"
 

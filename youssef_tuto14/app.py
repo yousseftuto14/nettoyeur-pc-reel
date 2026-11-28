@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import queue
 import threading
 from datetime import datetime
@@ -35,8 +36,9 @@ NAV = [
     ("startup", "04", "DÉMARRAGE"),
     ("storage", "05", "STOCKAGE"),
     ("widgets", "06", "WIDGETS BUREAU"),
-    ("log", "07", "JOURNAL"),
-    ("about", "08", "À PROPOS"),
+    ("tools", "07", "OUTILS"),
+    ("log", "08", "JOURNAL"),
+    ("about", "09", "À PROPOS"),
 ]
 
 CATEGORY_COLORS = {
@@ -255,6 +257,7 @@ class YoussefTuto14App(ctk.CTk):
             ("startup", self._build_startup),
             ("storage", self._build_storage),
             ("widgets", self._build_widgets),
+            ("tools", self._build_tools),
             ("log", self._build_log),
             ("about", self._build_about),
         ):
@@ -274,6 +277,7 @@ class YoussefTuto14App(ctk.CTk):
             "startup": "Démarrage système",
             "storage": "Analyse du stockage",
             "widgets": "Widgets du bureau",
+            "tools": "Outils avancés",
             "log": "Journal des opérations",
             "about": "Signature",
         }
@@ -1563,6 +1567,92 @@ class YoussefTuto14App(ctk.CTk):
             window, text="CRÉER LE WIDGET", height=40, font=FONT_BODY,
             fg_color=COLORS["accent"], text_color=COLORS["bg"], command=create,
         ).pack(fill="x", padx=40, pady=(22, 20))
+
+    def _build_tools(self, parent: ctk.CTkFrame) -> None:
+        parent.grid_columnconfigure(0, weight=1)
+        scroll = ctk.CTkScrollableFrame(parent, fg_color="transparent")
+        scroll.grid(row=0, column=0, sticky="nsew")
+        scroll.grid_columnconfigure(0, weight=1)
+
+        card = ctk.CTkFrame(
+            scroll, fg_color=COLORS["panel"], corner_radius=20,
+            border_width=1, border_color=COLORS["border"],
+        )
+        card.pack(fill="x", padx=24, pady=(24, 12))
+        card.grid_columnconfigure(0, weight=1)
+        ctk.CTkLabel(
+            card, text="OUTILS AVANCÉS", font=FONT_H2, text_color=COLORS["text"]
+        ).grid(row=0, column=0, sticky="w", padx=20, pady=(18, 6))
+        ctk.CTkLabel(
+            card,
+            text=(
+                "Doublons et gros fichiers : analyse disponible dans l'onglet Stockage.\n"
+                "Whitelist et quarantaine : applications protégées et suppression réversible.\n"
+                "Journal : export complet de toutes les actions."
+            ),
+            font=FONT_BODY, text_color=COLORS["text_muted"],
+            justify="left", anchor="w",
+        ).grid(row=1, column=0, sticky="w", padx=20, pady=(0, 14))
+
+        actions = ctk.CTkFrame(card, fg_color="transparent")
+        actions.grid(row=2, column=0, sticky="ew", padx=20, pady=(0, 18))
+        ctk.CTkButton(
+            actions, text="ANALYSER LE STOCKAGE", font=FONT_H3,
+            fg_color=COLORS["accent"], hover_color=COLORS["accent_hover"],
+            text_color="#FFFFFF", height=38, corner_radius=12,
+            command=lambda: self.show_view("storage"),
+        ).pack(side="left", padx=(0, 8))
+        ctk.CTkButton(
+            actions, text="EXPORTER LE JOURNAL", font=FONT_H3,
+            fg_color=COLORS["panel_light"], border_width=1,
+            border_color=COLORS["border"], text_color=COLORS["text"],
+            height=38, corner_radius=12, command=self._export_log_txt,
+        ).pack(side="left")
+
+        info = ctk.CTkFrame(
+            scroll, fg_color=COLORS["panel"], corner_radius=20,
+            border_width=1, border_color=COLORS["border"],
+        )
+        info.pack(fill="x", padx=24, pady=12)
+        tasks = cleaner.get_tasks()
+        protected = []
+        try:
+            data = json.loads(config.WHITELIST_FILE.read_text(encoding="utf-8"))
+            protected = data.get("protected", data) if isinstance(data, dict) else data
+        except Exception:
+            pass
+        count = len(protected) if isinstance(protected, (list, dict)) else 0
+        for label, value in (
+            ("Modules de nettoyage", str(len(tasks))),
+            ("Catégories de tâches", str(len({t.category for t in tasks}))),
+            ("Applications protégées", str(count)),
+            ("Suppression réversible", "Corbeille Windows"),
+        ):
+            row = ctk.CTkFrame(info, fg_color="transparent")
+            row.pack(fill="x", padx=20, pady=6)
+            ctk.CTkLabel(
+                row, text=label, font=FONT_BODY, text_color=COLORS["text_muted"], anchor="w"
+            ).pack(side="left")
+            ctk.CTkLabel(
+                row, text=value, font=FONT_H3, text_color=COLORS["accent"]
+            ).pack(side="right")
+
+    def _export_log_txt(self) -> None:
+        target = filedialog.asksaveasfilename(
+            parent=self,
+            title="Exporter le journal",
+            defaultextension=".txt",
+            initialfile="youssef_tuto14_journal.txt",
+            filetypes=(("Fichiers texte", "*.txt"), ("Tous les fichiers", "*.*")),
+        )
+        if not target:
+            return
+        try:
+            source = config.LOG_FILE.read_text(encoding="utf-8", errors="replace")
+            Path(target).write_text(source, encoding="utf-8")
+            log("Journal exporté avec succès.")
+        except Exception as exc:
+            messagebox.showerror("Export", f"Impossible d'exporter le journal : {exc}", parent=self)
 
     def _build_log(self, parent: ctk.CTkFrame) -> None:
         parent.grid_columnconfigure(0, weight=1)

@@ -11,7 +11,7 @@ from pathlib import Path
 
 APP_NAME = "Youssef Tuto14"
 APP_TAGLINE = "YOU2SEF TU TO 14"
-VERSION = "4.2.1"
+VERSION = "4.3.0"
 AUTHOR = "Youssef Tuto14"
 
 # Dépôt GitHub hébergeant les Releases de la version PC.

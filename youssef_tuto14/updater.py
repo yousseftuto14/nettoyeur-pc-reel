@@ -20,11 +20,24 @@ UPDATE_DIR = config.APP_DATA / "updates"
 USER_AGENT = "YoussefTuto14-Updater/4.1"
 
 
-def _version_tuple(raw: str) -> tuple[int, int, int]:
-    numbers = [int(n) for n in re.findall(r"\d+", raw)][:3]
-    while len(numbers) < 3:
-        numbers.append(0)
-    return numbers[0], numbers[1], numbers[2]
+def _version_key(raw: str) -> tuple:
+    """Clé de comparaison semver : stable > bêta pour un même tronc x.y.z."""
+    value = raw.strip()
+    if value.startswith("v"):
+        value = value[1:]
+    value = value.split("+", 1)[0]
+    parts = value.split("-", 1)
+    core = [int(n) for n in re.findall(r"\d+", parts[0])][:3]
+    while len(core) < 3:
+        core.append(0)
+    if len(parts) == 1:
+        # 1 = stable, 0 = pré-release : stable gagne à tronc égal.
+        return core[0], core[1], core[2], 1, ()
+    identifiers = tuple(
+        (0, int(token)) if token.isdigit() else (1, token)
+        for token in parts[1].split(".") if token
+    )
+    return core[0], core[1], core[2], 0, identifiers
 
 
 def check_latest(repo: str | None = None) -> dict | None:
@@ -45,7 +58,7 @@ def check_latest(repo: str | None = None) -> dict | None:
         return None
 
     tag = str(data.get("tag_name") or "")
-    if _version_tuple(tag) <= _version_tuple(config.VERSION):
+    if _version_key(tag) <= _version_key(config.VERSION):
         return None
 
     asset = None
