@@ -40,6 +40,7 @@ refresh_fonts()
 PAINT_PAUSED = False
 PERFORMANCE_MODE = False  # rendu allégé ; n'affecte ni le nettoyage ni le monitoring
 LOW_INK = False  # rendu plat ; compatible avec les 3 palettes et le mode performance
+HIGH_CONTRAST = False  # contraste renforcé : traits francs, pas de halo
 _pending_paints: dict[int, str] = {}
 
 
@@ -58,6 +59,17 @@ def set_low_ink(enabled: bool) -> None:
 def low_ink() -> bool:
     """État du rendu faible encre (utilisé par les canvas)."""
     return LOW_INK
+
+
+def set_high_contrast(enabled: bool) -> None:
+    """Active le contraste renforcé des canvas sans toucher au nettoyage."""
+    global HIGH_CONTRAST
+    HIGH_CONTRAST = bool(enabled)
+
+
+def high_contrast() -> bool:
+    """État du contraste renforcé (utilisé par les canvas)."""
+    return HIGH_CONTRAST
 
 
 def paint_delay(delay: int) -> int:
@@ -102,7 +114,7 @@ def shade(hex_color: str, factor: float) -> str:
         channels = [int(value[i : i + 2], 16) for i in (0, 2, 4)]
     except ValueError:
         return COLORS["panel_light"]
-    if LOW_INK:
+    if LOW_INK or HIGH_CONTRAST:
         # Aucun dégradé : une couleur plate pour les traits, une surface unie
         # pour les fonds/halos. Le texte garde sa couleur d'origine.
         return COLORS["border"] if factor >= 1 else COLORS["panel_light"]
@@ -118,10 +130,11 @@ def tint(hex_color: str, strength: float) -> str:
         channels = [int(value[i : i + 2], 16) for i in (0, 2, 4)]
     except ValueError:
         return COLORS["panel_light"]
-    if LOW_INK:
-        # Faible encre : pas de mélange progressif, donc pas de halo ni
-        # d'ombrage. Les valeurs faibles servent de fond, les fortes de texte.
-        return COLORS["panel_light"] if strength < 0.5 else hex_color
+    if LOW_INK or HIGH_CONTRAST:
+        # Faible encre / contraste : pas de mélange progressif, donc pas de
+        # halo ni d'ombrage. Les valeurs faibles servent de fond, les fortes
+        # de texte (ou de la couleur sémantique en contraste renforcé).
+        return COLORS["border"] if strength < 0.5 else hex_color
     amount = max(0.0, min(1.0, strength))
     return "#" + "".join(
         f"{int(255 * (1 - amount) + channel * amount):02x}" for channel in channels
@@ -173,7 +186,7 @@ class GradientStrip(ctk.CTkFrame):
         self.canvas.delete("all")
         width = max(10, self.canvas.winfo_width())
         # Gradient désactivé en performance ou faible encre : bande unie.
-        if PERFORMANCE_MODE or LOW_INK:
+        if PERFORMANCE_MODE or LOW_INK or HIGH_CONTRAST:
             self.canvas.create_rectangle(
                 0, 0, width, 2 if LOW_INK else 4,
                 fill=self.color if LOW_INK else tint(self.color, 0.75), outline="",
@@ -229,7 +242,7 @@ class NeonGauge(ctk.CTkFrame):
         size = self.size
         box = (8, 8, size - 8, size - 8)
         # Halo néon supprimé en performance ou faible encre (dessin coûteux).
-        if not PERFORMANCE_MODE and not LOW_INK:
+        if not PERFORMANCE_MODE and not LOW_INK and not HIGH_CONTRAST:
             for width, factor in ((16, 0.10), (12, 0.16)):
                 canvas.create_arc(
                     *box, start=135, extent=-(self.current / 100) * 270,
@@ -293,7 +306,7 @@ class MiniChart(ctk.CTkFrame):
             points.append((x, y))
         coords = [coordinate for point in points for coordinate in point]
         if len(coords) >= 4:
-            if not LOW_INK:
+            if not LOW_INK and not HIGH_CONTRAST:
                 canvas.create_polygon(
                     [points[0][0], height] + coords + [points[-1][0], height],
                     fill=tint(self.color, 0.16), outline="", smooth=True,
@@ -303,7 +316,7 @@ class MiniChart(ctk.CTkFrame):
                 coords, fill=self.color, width=1 if LOW_INK else 2, smooth=True
             )
         last_x, last_y = points[-1]
-        if not LOW_INK:
+        if not LOW_INK and not HIGH_CONTRAST:
             canvas.create_oval(
                 last_x - 5, last_y - 5, last_x + 5, last_y + 5,
                 fill=tint(self.color, 0.25), outline="",
@@ -397,7 +410,7 @@ class FreedChart(ctk.CTkFrame):
             y = height - 16 - point["cumulative"] / maximum * (height - 32)
             coords.extend((x, y))
         if len(coords) >= 4:
-            if not LOW_INK:
+            if not LOW_INK and not HIGH_CONTRAST:
                 canvas.create_polygon(
                     [coords[0], height - 16] + coords + [coords[-2], height - 16],
                     fill=tint(COLORS["accent"], 0.16), outline="", smooth=True,
@@ -421,6 +434,100 @@ class FreedChart(ctk.CTkFrame):
         canvas.create_text(
             width - 6, height - 5, text=f"{first} → {last}", anchor="se",
             fill=COLORS["text_muted"], font=FONT_TINY,
+        )
+
+
+class FreedDonut(ctk.CTkFrame):
+    """Donut réel des octets libérés, alimenté par clean_history.
+
+    Les parts sont fournies par l'appelant (catégories déduites des sources
+    ``tache:<id>``) : aucun chiffre n'est calculé ou inventé ici, seule la
+    géométrie des arcs est dérivée des octets reçus.
+    """
+
+    def __init__(
+        self, master, height: int = 230,
+        empty_text: str | None = None,
+    ) -> None:
+        super().__init__(
+            master, fg_color=COLORS["panel"], corner_radius=12,
+            border_width=1, border_color=COLORS["border"],
+        )
+        self.grid_columnconfigure(0, weight=1)
+        self.slices: list[dict] = []
+        self.total_freed = 0
+        self.empty_text = empty_text or "Aucun nettoyage pour le moment"
+        self.empty_label = ctk.CTkLabel(
+            self, text=self.empty_text, font=FONT_UI,
+            text_color=COLORS["text_muted"], anchor="w", wraplength=280,
+        )
+        self.empty_label.grid(row=0, column=0, sticky="w", padx=14, pady=18)
+        self.canvas = tk.Canvas(
+            self, height=height, bg=COLORS["panel"], highlightthickness=0, bd=0
+        )
+        self.canvas.grid(row=0, column=0, sticky="nsew", padx=8, pady=8)
+        self.canvas.grid_remove()
+        self.canvas.bind(
+            "<Configure>", lambda _event: schedule_paint(self, self._paint, 120)
+        )
+
+    def set_slices(self, slices: list[dict], total_freed: int = 0) -> None:
+        """Affiche des tranches réelles ; état vide explicite sinon."""
+        self.slices = list(slices)
+        self.total_freed = max(0, int(total_freed))
+        if not self.slices:
+            self.canvas.grid_remove()
+            self.empty_label.configure(text=self.empty_text)
+            self.empty_label.grid()
+        else:
+            self.empty_label.grid_remove()
+            self.canvas.grid()
+            schedule_paint(self, self._paint, 40)
+
+    def _paint(self) -> None:
+        if PAINT_PAUSED or not self.slices:
+            return
+        canvas = self.canvas
+        canvas.delete("all")
+        width = max(80, canvas.winfo_width())
+        height = max(80, canvas.winfo_height())
+        diameter = max(60, min(width, height) - 16)
+        left = (width - diameter) / 2
+        top = (height - diameter) / 2
+        box = (left, top, left + diameter, top + diameter)
+        total = sum(max(0, int(item["freed_bytes"])) for item in self.slices)
+        if total <= 0:
+            return
+        canvas.create_oval(
+            *box, outline=COLORS["border"], width=2 if HIGH_CONTRAST else 1
+        )
+        start = -90.0
+        for item in self.slices:
+            value = max(0, int(item["freed_bytes"]))
+            if value <= 0:
+                continue
+            extent = value / total * 360.0
+            canvas.create_arc(
+                *box, start=start, extent=extent, style="pieslice",
+                fill=item.get("color", COLORS["accent"]),
+                outline=COLORS["bg"] if not HIGH_CONTRAST else COLORS["border"],
+                width=2 if HIGH_CONTRAST else 1,
+            )
+            start += extent
+        inner = diameter * (0.48 if not LOW_INK else 0.42)
+        canvas.create_oval(
+            width / 2 - inner / 2, height / 2 - inner / 2,
+            width / 2 + inner / 2, height / 2 + inner / 2,
+            fill=COLORS["panel"], outline=COLORS["border"],
+            width=2 if HIGH_CONTRAST else 1,
+        )
+        canvas.create_text(
+            width / 2, height / 2 - 8, text=format_size(self.total_freed),
+            font=FONT_UI_BOLD, fill=COLORS["text"],
+        )
+        canvas.create_text(
+            width / 2, height / 2 + 12, text="LIBÉRÉS",
+            font=FONT_TINY, fill=COLORS["text_muted"],
         )
 
 

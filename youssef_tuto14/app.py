@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import calendar
 import csv
 import hashlib
 import http.client
@@ -26,15 +27,17 @@ import customtkinter as ctk
 
 from . import (
     benchmark, cleaner, clean_history, clean_profiles, config, desktop_widgets,
-    duplicates, file_filters, global_search, html_report, lan_sync, monitor,
+    duplicates, file_filters, global_search, html_report, i18n, lan_sync, monitor,
     notifications, preferences_io, processes, protection, settings, startup,
-    storage, theme, updater, utils, version_history,
+    storage, theme, updater, usb_scan, utils, version_history,
 )
 from .config import COLORS
 from . import modernui
 from .modernui import (
-    FreedChart, ModernList, NetworkCard, StatCard, schedule_paint, shade, tint,
+    FreedChart, FreedDonut, ModernList, NetworkCard, StatCard,
+    schedule_paint, shade, tint,
 )
+from .i18n import anchor as rtl_anchor, attach_tooltip, justify as rtl_justify, tr
 from .utils import log
 from .version import APP_TAGLINE, AUTHOR, VERSION
 
@@ -489,6 +492,11 @@ class TheGoldenCleanApp(ctk.CTk):
         self.low_ink = settings.get_low_ink()
         modernui.set_low_ink(self.low_ink)
         desktop_widgets.set_low_ink(self.low_ink)
+        # 5.3.0 — contraste renforcé (palette dédiée par mode, cumulable).
+        self.high_contrast = settings.get_high_contrast()
+        modernui.set_high_contrast(self.high_contrast)
+        desktop_widgets.set_high_contrast(self.high_contrast)
+        self.language = i18n.current_language()  # français par défaut
         theme.apply_theme()
         try:
             ctk.set_default_color_theme("gold")  # contrôles CTk génériques
@@ -513,6 +521,10 @@ class TheGoldenCleanApp(ctk.CTk):
         self.monitor_service = monitor.MonitorService()
         self.preferences = settings.load()
         self.storage_scanner = storage.StorageScanner()
+        self.usb_scanner = usb_scan.UsbScanner()
+        self.usb_drives: list[dict] = []
+        self.usb_whitelist = usb_scan.load_whitelist()
+        self.selected_usb_file: str | None = None
         self.selected_file: str | None = None
         self.selected_folder: str | None = None
         self.cleaning_vars: dict[str, ctk.BooleanVar] = {}
@@ -550,6 +562,7 @@ class TheGoldenCleanApp(ctk.CTk):
         self._pending_theme_rebuild = False
         self.assistant_window: ctk.CTkToplevel | None = None
         self.guide_waiting_result = False
+        # 5.3.0 — camembert, calendrier, scan USB, contraste élevé, arabe.
         # 5.2.0 — recherche globale, rapport HTML, benchmark, exports signés.
         # 5.1.0 — thème personnalisé, texte agrandi, filtres, kiosque, LAN.
         self.font_scale = settings.get_font_scale()
@@ -584,6 +597,7 @@ class TheGoldenCleanApp(ctk.CTk):
         self.show_view("monitoring")
         self.widget_manager = desktop_widgets.WidgetManager(self, self.monitor_service)
         theme.register_listener(self._on_theme_changed)
+        i18n.register_listener(self._on_language_changed)
         self._ui_ready = True
         self.monitor_service.start()
         self.widget_manager.restore_all()
@@ -648,6 +662,7 @@ class TheGoldenCleanApp(ctk.CTk):
             self.assistant_window = None
         self.monitor_service.stop()
         self.storage_scanner.cancel()
+        self.usb_scanner.cancel()
         if self.duplicate_cancel is not None:
             self.duplicate_cancel.set()
         if self.lan_server is not None:
@@ -675,11 +690,14 @@ class TheGoldenCleanApp(ctk.CTk):
                 self.custom_colors.get("custom_text", settings.DEFAULTS["custom_text"]),
             )
             self._refresh_custom_swatches()
-        if self.cleaning_running or self.duplicate_scanning or self.benchmark_running:
+        if (
+            self.cleaning_running or self.duplicate_scanning
+            or self.benchmark_running or self.usb_scanner.busy()
+        ):
             messagebox.showinfo(
-                "Apparence",
-                "Nettoyage, analyse ou benchmark en cours : "
-                "change de thème une fois l'opération terminée.",
+                tr("Affichage"),
+                tr("Nettoyage ou analyse en cours : attends la fin de l'opération."),
+                parent=self,
             )
             self._refresh_appearance_buttons()
             return
@@ -705,13 +723,21 @@ class TheGoldenCleanApp(ctk.CTk):
             return
         self.after(0, self._rebuild_ui)
 
+    def _on_language_changed(self, _lang: str) -> None:
+        """Change de langue hors du callback : même reconstruction différée."""
+        if not self._ui_ready:
+            return
+        self.language = i18n.current_language()
+        self.after(0, self._rebuild_ui)
+
     def _flush_pending_rebuild(self) -> None:
-        """Applique un changement de thème différé à la fin d'une opération."""
+        """Applique un changement visuel différé à la fin d'une opération."""
         if (
             self._pending_theme_rebuild
             and not self.cleaning_running
             and not self.duplicate_scanning
             and not self.benchmark_running
+            and not self.usb_scanner.busy()
         ):
             self._pending_theme_rebuild = False
             self._rebuild_ui()
@@ -720,7 +746,10 @@ class TheGoldenCleanApp(ctk.CTk):
         """Reconstruit les vues avec la palette active, sans toucher aux canvas en cours."""
         if not self.winfo_exists():
             return
-        if self.cleaning_running or self.duplicate_scanning or self.benchmark_running:
+        if (
+            self.cleaning_running or self.duplicate_scanning
+            or self.benchmark_running or self.usb_scanner.busy()
+        ):
             # Garde identique à celle du sélecteur : jamais pendant une opération.
             self._pending_theme_rebuild = True
             return
@@ -751,6 +780,7 @@ class TheGoldenCleanApp(ctk.CTk):
         self.selected_file = None
         self.selected_folder = None
         self.selected_duplicate = None
+        self.selected_usb_file = None
         self._build_sidebar()
         self._build_content()
         self._apply_kiosk_state()
@@ -763,7 +793,9 @@ class TheGoldenCleanApp(ctk.CTk):
                 pass
         log(
             f"Interface reconstruite — apparence {theme.current_mode()}, "
-            f"faible encre {'activée' if self.low_ink else 'désactivée'}."
+            f"faible encre {'activée' if self.low_ink else 'désactivée'}, "
+            f"contraste {'activé' if self.high_contrast else 'désactivé'}, "
+            f"langue {self.language}."
         )
 
     # ==================================================================
@@ -806,8 +838,8 @@ class TheGoldenCleanApp(ctk.CTk):
         for key, number, label in NAV:
             button = ctk.CTkButton(
                 sidebar,
-                text=f"  {number}   {label}",
-                anchor="w", height=40, font=FONT_BODY,
+                text=f"  {number}   {tr(label)}",
+                anchor=rtl_anchor(), height=40, font=FONT_BODY,
                 fg_color="transparent", text_color=COLORS["text_muted"],
                 hover_color=COLORS["panel_light"], corner_radius=9,
                 command=lambda item=key: self.show_view(item),
@@ -830,11 +862,12 @@ class TheGoldenCleanApp(ctk.CTk):
         if not utils.is_admin():
             ctk.CTkButton(
                 bottom, text="ÉLÉVATION ADMIN", font=FONT_SMALL, height=28,
+                anchor=rtl_anchor(),
                 fg_color=COLORS["orange"], hover_color=tint(COLORS["orange"], 0.8),
                 text_color=COLORS["bg"], command=utils.request_admin,
             ).pack(fill="x", padx=10, pady=(0, 10))
         ctk.CTkCheckBox(
-            bottom, text="MODE PERFORMANCE", variable=self.performance_var,
+            bottom, text=tr("MODE PERFORMANCE"), variable=self.performance_var,
             font=FONT_SMALL, checkbox_width=14, checkbox_height=14,
             fg_color=COLORS["accent"], hover_color=tint(COLORS["accent"], 0.7),
             command=self._toggle_performance_mode,
@@ -856,7 +889,8 @@ class TheGoldenCleanApp(ctk.CTk):
         header = ctk.CTkFrame(root, height=74, fg_color="transparent")
         header.grid(row=0, column=0, sticky="ew", padx=28, pady=(18, 2))
         self.header_title = ctk.CTkLabel(
-            header, text="", font=FONT_TITLE, text_color=COLORS["text"], anchor="w"
+            header, text="", font=FONT_TITLE, text_color=COLORS["text"],
+            anchor=rtl_anchor()
         )
         self.header_title.pack(side="left")
 
@@ -868,7 +902,7 @@ class TheGoldenCleanApp(ctk.CTk):
         search_box.pack(side="right", padx=(0, 12))
         self.search_entry = ctk.CTkEntry(
             search_box, width=270, height=32, textvariable=self.search_var,
-            placeholder_text="RECHERCHE GLOBALE", font=FONT_SMALL,
+            placeholder_text=tr("RECHERCHE GLOBALE"), font=FONT_SMALL,
             fg_color=COLORS["bg"], border_color=COLORS["border"],
             text_color=COLORS["text"], corner_radius=10,
         )
@@ -887,7 +921,7 @@ class TheGoldenCleanApp(ctk.CTk):
         )
         status.pack(side="right")
         self.live = ctk.CTkLabel(
-            status, text="● LIVE", font=FONT_SMALL, text_color=COLORS["green"]
+            status, text=tr("● LIVE"), font=FONT_SMALL, text_color=COLORS["green"]
         )
         self.live.pack(side="left", padx=12, pady=6)
         self.header_stats = ctk.CTkLabel(
@@ -898,7 +932,7 @@ class TheGoldenCleanApp(ctk.CTk):
         # Bouton de sortie du mode kiosque : créé une fois par reconstruction,
         # masqué tant que le mode kiosque est inactif (voir _apply_kiosk_state).
         self.kiosk_exit_button = ctk.CTkButton(
-            status, text="QUITTER LE MODE KIOSQUE", font=FONT_SMALL, height=30,
+            status, text=tr("QUITTER LE MODE KIOSQUE"), font=FONT_SMALL, height=30,
             fg_color=COLORS["danger"], hover_color=COLORS["danger_hover"],
             text_color=COLORS["bg"], corner_radius=10,
             command=self._exit_kiosk,
@@ -906,8 +940,9 @@ class TheGoldenCleanApp(ctk.CTk):
 
         ctk.CTkLabel(
             root,
-            text="SYSTÈME PROTÉGÉ  ·  aucun fichier Windows, antivirus ou pare-feu modifié",
-            font=FONT_SMALL, text_color=tint(COLORS["green"], 0.85), anchor="w",
+            text=tr("SYSTÈME PROTÉGÉ  ·  aucun fichier Windows, antivirus ou pare-feu modifié"),
+            font=FONT_SMALL, text_color=tint(COLORS["green"], 0.85), anchor=rtl_anchor(),
+            justify=rtl_justify(),
         ).grid(row=1, column=0, sticky="ew", padx=28, pady=(0, 8))
 
         holder = ctk.CTkFrame(root, fg_color="transparent")
@@ -950,7 +985,7 @@ class TheGoldenCleanApp(ctk.CTk):
             "about": "Signature",
             "dev": "Console dev · suivi & publication",
         }
-        self.header_title.configure(text=titles.get(key, key))
+        self.header_title.configure(text=tr(titles.get(key, key)))
         for name, button in self.nav_buttons.items():
             button.configure(
                 fg_color=tint(COLORS["accent"], 0.13) if name == key else "transparent",
@@ -967,10 +1002,12 @@ class TheGoldenCleanApp(ctk.CTk):
             self._refresh_startup()
         elif key == "storage":
             self._refresh_storage_ui()
+            self._refresh_usb_ui()
         elif key == "widgets":
             self._refresh_widgets_ui()
         elif key == "log":
             self._refresh_log()
+            self._refresh_calendar()
         elif key == "tools":
             self._refresh_history()
             self._refresh_filtered_files()
@@ -1262,11 +1299,10 @@ class TheGoldenCleanApp(ctk.CTk):
         de thème. Le nettoyage et le monitoring restent toujours actifs.
         """
         enabled = not self.low_ink
-        if self.cleaning_running or self.duplicate_scanning:
-            messagebox.showinfo(
-                "Faible encre",
-                "Nettoyage ou analyse en cours : change le rendu une fois l'opération terminée.",
-            )
+        if not self._guard_visual_change():
+            self.low_ink_var.set(self.low_ink)
+            self._refresh_low_ink_ui()
+            return
             self.low_ink_var.set(self.low_ink)
             self._refresh_low_ink_ui()
             return
@@ -1282,18 +1318,60 @@ class TheGoldenCleanApp(ctk.CTk):
         button = getattr(self, "low_ink_button", None)
         if self._alive(button):
             button.configure(
-                text=("FAIBLE ENCRE : ON  (clic = OFF)"
-                      if self.low_ink else "FAIBLE ENCRE : OFF  (clic = ON)"),
+                text=tr("FAIBLE ENCRE : ON  (clic = OFF)")
+                if self.low_ink else tr("FAIBLE ENCRE : OFF  (clic = ON)"),
                 fg_color=COLORS["accent"] if self.low_ink else COLORS["panel_light"],
                 text_color=COLORS["bg"] if self.low_ink else COLORS["text"],
             )
 
+    def _toggle_high_contrast(self) -> None:
+        """Contraste renforcé persistant, refusé pendant nettoyage ou scan."""
+        if not self._guard_visual_change():
+            return
+        enabled = not self.high_contrast
+        self.high_contrast = theme.apply_high_contrast(enabled, persist=True)
+        modernui.set_high_contrast(self.high_contrast)
+        desktop_widgets.set_high_contrast(self.high_contrast)
+        self._refresh_high_contrast_ui()
+
+    def _refresh_high_contrast_ui(self) -> None:
+        button = getattr(self, "high_contrast_button", None)
+        if self._alive(button):
+            button.configure(
+                text=tr("CONTRASTE ÉLEVÉ : ON  (clic = OFF)")
+                if self.high_contrast else tr("CONTRASTE ÉLEVÉ : OFF  (clic = ON)"),
+                fg_color=COLORS["accent"] if self.high_contrast else COLORS["panel_light"],
+                text_color=COLORS["bg"] if self.high_contrast else COLORS["text"],
+            )
+
+    def _toggle_language(self, lang: str) -> None:
+        """Bascule FR/AR avec la même garde que les changements visuels."""
+        if not self._guard_visual_change():
+            return
+        if i18n.current_language() == settings.normalize_language(lang):
+            return
+        self.language = i18n.set_language(lang)  # notifie -> reconstruction différée
+        self._refresh_language_ui()
+
+    def _refresh_language_ui(self) -> None:
+        buttons = getattr(self, "language_buttons", {})
+        for code, button in buttons.items():
+            selected = code == i18n.current_language()
+            button.configure(
+                fg_color=COLORS["accent"] if selected else COLORS["panel_light"],
+                text_color=COLORS["bg"] if selected else COLORS["text"],
+                border_width=1, border_color=COLORS["accent"],
+            )
+
     def _guard_visual_change(self) -> bool:
         """Refuse toute reconstruction pendant un nettoyage ou un scan."""
-        if self.cleaning_running or self.duplicate_scanning:
+        if (
+            self.cleaning_running or self.duplicate_scanning
+            or self.benchmark_running or self.usb_scanner.busy()
+        ):
             messagebox.showinfo(
-                "Affichage",
-                "Nettoyage ou analyse en cours : attends la fin de l'opération.",
+                tr("Affichage"),
+                tr("Nettoyage ou analyse en cours : attends la fin de l'opération."),
                 parent=self,
             )
             return False
@@ -1958,7 +2036,7 @@ class TheGoldenCleanApp(ctk.CTk):
                 text="ADMINISTRATEUR" if utils.is_admin() else "MODE UTILISATEUR"
             )
             self.live.configure(
-                text="● LIVE",
+                text=tr("● LIVE"),
                 text_color=COLORS["green"] if self.poll_count % 2 == 0 else tint(COLORS["green"], 0.6),
             )
 
@@ -1986,8 +2064,12 @@ class TheGoldenCleanApp(ctk.CTk):
                 and not modernui.PAINT_PAUSED
             ):
                 self._refresh_storage_ui()
+            if self.usb_scanner.busy() or self.current_view == "storage":
+                self._refresh_usb_ui()  # mises à jour progressives du scan USB
         except Exception as exc:
             log(f"Poll : {exc}", "WARNING")
+        if getattr(self, "_pending_theme_rebuild", False):
+            self._flush_pending_rebuild()  # y compris après un scan USB
         self.poll_count += 1
         self.after(self._ui_poll_ms(), self._poll)
 
@@ -2308,7 +2390,8 @@ class TheGoldenCleanApp(ctk.CTk):
         self.clean_progress.set(0)
         self.clean_progress.pack(fill="x", padx=16, pady=(10, 6))
         ctk.CTkButton(
-            right, text="NETTOYER LA SÉLECTION", height=42, font=FONT_BODY,
+            right, text=tr("NETTOYER LA SÉLECTION"), height=42,
+            anchor=rtl_anchor(), font=FONT_BODY,
             fg_color=COLORS["accent"], hover_color=tint(COLORS["accent"], 0.8),
             text_color=COLORS["bg"], command=self._clean_selected,
         ).pack(fill="x", padx=16, pady=(8, 4))
@@ -2629,7 +2712,7 @@ class TheGoldenCleanApp(ctk.CTk):
             return
         selected = [task for task in cleaner.get_tasks() if self.cleaning_vars[task.id].get()]
         if not selected:
-            messagebox.showinfo("Sélection", "Coche au moins une tâche.")
+            messagebox.showinfo(tr("Sélection"), "Coche au moins une tâche.", parent=self)
             return
         if messagebox.askyesno(
             "Confirmer", f"{len(selected)} tâche(s). Caches uniquement, sécurité intacte."
@@ -2972,7 +3055,7 @@ class TheGoldenCleanApp(ctk.CTk):
             return
         selected = self._guide_selected_tasks()
         if not selected:
-            messagebox.showinfo("Sélection", "Coche au moins une tâche.")
+            messagebox.showinfo(tr("Sélection"), "Coche au moins une tâche.", parent=self)
             return
         names = "\n".join(f"• {task.name}" for task in selected)
         if not messagebox.askyesno(
@@ -3136,21 +3219,21 @@ class TheGoldenCleanApp(ctk.CTk):
         toolbar = ctk.CTkFrame(parent, fg_color="transparent")
         toolbar.grid(row=1, column=0, sticky="ew", pady=(12, 6))
         for text, color, command in (
-            ("SCANNER MON PROFIL", COLORS["accent"], self._scan_user_profile),
-            ("CHOISIR UN DOSSIER", COLORS["green"], self._choose_scan_folder),
-            ("ARRÊTER", COLORS["danger"], self.storage_scanner.cancel),
+            (tr("SCANNER MON PROFIL"), COLORS["accent"], self._scan_user_profile),
+            (tr("CHOISIR UN DOSSIER"), COLORS["green"], self._choose_scan_folder),
+            (tr("ARRÊTER"), COLORS["danger"], self.storage_scanner.cancel),
         ):
             ctk.CTkButton(
-                toolbar, text=text, height=32, font=FONT_SMALL,
+                toolbar, text=text, height=32, font=FONT_SMALL, anchor=rtl_anchor(),
                 fg_color=tint(color, 0.16), text_color=color,
                 border_width=1, border_color=tint(color, 0.4), command=command,
             ).pack(side="left", padx=(0, 8))
         for text, command in (
-            ("OUVRIR", self._open_selected_file),
-            ("→ CORBEILLE", self._recycle_selected_file),
+            (tr("OUVRIR"), self._open_selected_file),
+            (tr("→ CORBEILLE"), self._recycle_selected_file),
         ):
             ctk.CTkButton(
-                toolbar, text=text, height=32, font=FONT_SMALL,
+                toolbar, text=text, height=32, font=FONT_SMALL, anchor=rtl_anchor(),
                 fg_color=COLORS["panel_light"], command=command,
             ).pack(side="right", padx=(6, 0))
 
@@ -3159,6 +3242,96 @@ class TheGoldenCleanApp(ctk.CTk):
             font=FONT_SMALL, text_color=COLORS["text_muted"], anchor="w",
         )
         self.storage_status.grid(row=2, column=0, sticky="ew", pady=(0, 8))
+
+        # 5.3.0 — USB : détection DRIVE_REMOVABLE uniquement, scan en lecture
+        # seule, whitelist utilisateur, corbeille après confirmation explicite.
+        usb = ctk.CTkFrame(
+            parent, fg_color=COLORS["panel"], corner_radius=14,
+            border_width=1, border_color=COLORS["border"],
+        )
+        usb.grid(row=3, column=0, sticky="ew", pady=(0, 10))
+        usb.grid_columnconfigure((0, 1, 2), weight=1)
+        ctk.CTkLabel(
+            usb, text=tr("LECTEURS AMOVIBLES (USB)"), font=FONT_H3,
+            text_color=COLORS["text"], anchor=rtl_anchor(),
+        ).grid(row=0, column=0, columnspan=3, sticky="ew", padx=14, pady=(10, 2))
+        ctk.CTkLabel(
+            usb,
+            text=" Lecture seule · jamais les disques fixes, System32 ni les outils de sécurité.",
+            font=FONT_SMALL, text_color=COLORS["text_muted"],
+            anchor=rtl_anchor(), justify=rtl_justify(),
+        ).grid(row=1, column=0, columnspan=3, sticky="ew", padx=14, pady=(0, 6))
+        self.usb_ext_var = ctk.StringVar(
+            value=",".join(self.usb_whitelist["extensions"])
+        )
+        ctk.CTkEntry(
+            usb, textvariable=self.usb_ext_var, height=30, font=FONT_SMALL,
+            placeholder_text="WHITELIST : .tmp,.log,.old",
+            fg_color=COLORS["bg"], border_color=COLORS["border"],
+            text_color=COLORS["text"], corner_radius=9,
+        ).grid(row=2, column=0, sticky="ew", padx=(14, 6), pady=(0, 6))
+        ctk.CTkButton(
+            usb, text="ENREGISTRER WHITELIST", height=30, font=FONT_SMALL,
+            fg_color=COLORS["panel_light"], border_width=1,
+            border_color=COLORS["border"], text_color=COLORS["text"],
+            command=self._apply_usb_whitelist,
+        ).grid(row=2, column=1, sticky="ew", padx=6, pady=(0, 6))
+        self.usb_drive_var = ctk.StringVar(value="")
+        self.usb_drive_combo = ctk.CTkComboBox(
+            usb, variable=self.usb_drive_var, values=[], height=30,
+            font=FONT_SMALL, state="readonly",
+            fg_color=COLORS["bg"], border_color=COLORS["border"],
+            text_color=COLORS["text"],
+        )
+        self.usb_drive_combo.grid(row=2, column=2, sticky="ew", padx=(6, 14), pady=(0, 6))
+        for column, (label, color, command, tooltip) in enumerate(
+            (
+                (tr("DÉTECTER USB"), COLORS["accent"], self._detect_usb,
+                 tr("Jamais les disques fixes, System32 ni les outils de sécurité.")),
+                (tr("SCANNER USB (LECTURE SEULE)"), COLORS["green"], self._start_usb_scan,
+                 tr("Analyse en lecture seule : aucun fichier n'est modifié.")),
+                ("ARRÊTER LE SCAN USB", COLORS["danger"], self._cancel_usb_scan, ""),
+            )
+        ):
+            button = ctk.CTkButton(
+                usb, text=label, height=30, font=FONT_SMALL, anchor=rtl_anchor(),
+                fg_color=tint(color, 0.16), text_color=color,
+                border_width=1, border_color=tint(color, 0.4), command=command,
+            )
+            button.grid(row=3, column=column, sticky="ew", padx=(14 if column == 0 else 6, 6), pady=(0, 6))
+            if tooltip:
+                attach_tooltip(button, tooltip)
+        self.usb_recycle_button = ctk.CTkButton(
+            usb, text="→ CORBEILLE (USB)", height=30, font=FONT_SMALL,
+            anchor=rtl_anchor(), fg_color=tint(COLORS["danger"], 0.18),
+            text_color=COLORS["danger"], border_width=1,
+            border_color=tint(COLORS["danger"], 0.45),
+            command=self._recycle_usb_selection,
+        )
+        self.usb_recycle_button.grid(row=4, column=0, sticky="ew", padx=(14, 6), pady=(0, 6))
+        self.usb_recycle_all_button = ctk.CTkButton(
+            usb, text="→ CORBEILLE (TOUS)", height=30, font=FONT_SMALL,
+            anchor=rtl_anchor(), fg_color=COLORS["panel_light"],
+            border_width=1, border_color=COLORS["border"],
+            text_color=COLORS["text"], command=self._recycle_usb_all,
+        )
+        self.usb_recycle_all_button.grid(row=4, column=1, sticky="ew", padx=6, pady=(0, 6))
+        self.usb_status = ctk.CTkLabel(
+            usb, text="", font=FONT_SMALL,
+            text_color=COLORS["text_muted"], anchor=rtl_anchor(),
+        )
+        self.usb_status.grid(row=5, column=0, columnspan=3, sticky="ew", padx=14, pady=(0, 4))
+        self.usb_list = ModernList(
+            usb,
+            columns=[
+                {"key": "name", "label": "FICHIER", "font": FONT_SMALL},
+                {"key": "size", "label": "TAILLE", "width": 100, "font": FONT_SMALL},
+                {"key": "modified", "label": "MODIFIÉ", "width": 100, "font": FONT_SMALL},
+            ],
+            row_height=26, height=130,
+            on_select=lambda row: setattr(self, "selected_usb_file", row.get("_path")),
+        )
+        self.usb_list.grid(row=6, column=0, columnspan=3, sticky="ew", padx=8, pady=(0, 10))
 
         lists = ctk.CTkFrame(parent, fg_color="transparent")
         lists.grid(row=4, column=0, sticky="nsew")
@@ -3294,6 +3467,182 @@ class TheGoldenCleanApp(ctk.CTk):
         if ok:
             self.selected_file = None
             self._refresh_storage_ui()
+
+    # ==================================================================
+    # USB — lecture seule, whitelist, corbeille après confirmation
+    # ==================================================================
+    def _usb_extensions(self) -> list[str]:
+        raw = self.usb_ext_var.get() if hasattr(self, "usb_ext_var") else ""
+        return [part.strip().lower() for part in raw.split(",") if part.strip()]
+
+    def _apply_usb_whitelist(self) -> None:
+        requested = self._usb_extensions()
+        saved = usb_scan.save_whitelist(requested, self.usb_whitelist.get("folders"))
+        self.usb_whitelist = saved
+        self.usb_ext_var.set(",".join(saved["extensions"]))
+        dropped = len(requested) - len(saved["extensions"])
+        note = f" · {dropped} entrée(s) invalide(s) ignorée(s)" if dropped > 0 else ""
+        self.usb_status.configure(
+            text=f"Whitelist USB enregistrée : {len(saved['extensions'])} extensions{note}."
+        )
+        log(f"Whitelist USB mise à jour : {saved['extensions']}")
+
+    def _detect_usb(self) -> None:
+        drives = usb_scan.removable_drives()
+        self.usb_drives = drives
+        mounts = [item["mount"] for item in drives]
+        combo = getattr(self, "usb_drive_combo", None)
+        if self._alive(combo):
+            combo.configure(values=mounts)
+            self.usb_drive_var.set(mounts[0] if mounts else "")
+        if drives:
+            detail = ", ".join(
+                f"{item['mount']} ({utils.format_size(item['free'])} libres)"
+                if item.get("available") else f"{item['mount']} (sans média)"
+                for item in drives
+            )
+            self.usb_status.configure(text=f"{len(drives)} lecteur(s) amovible(s) : {detail}")
+        else:
+            self.usb_status.configure(text=tr("Aucun lecteur amovible détecté"))
+        log(f"Détection USB : {len(drives)} lecteur(s) amovible(s).")
+
+    def _start_usb_scan(self) -> None:
+        if not self._guard_visual_change():
+            return
+        mount = self.usb_drive_var.get().strip()
+        if not mount:
+            self._detect_usb()
+            mount = self.usb_drive_var.get().strip()
+        if not mount:
+            messagebox.showinfo(
+                "USB", tr("Aucun lecteur amovible détecté."), parent=self
+            )
+            return
+        extensions = self._usb_extensions()
+        ok, message = self.usb_scanner.start_scan(
+            mount, extensions=extensions,
+            folders=self.usb_whitelist.get("folders"),
+            require_removable=True,
+        )
+        self.usb_status.configure(text=message)
+        if not ok:
+            messagebox.showinfo("USB", message, parent=self)
+        else:
+            log(f"Scan USB démarré sur {mount} (lecture seule).")
+
+    def _cancel_usb_scan(self) -> None:
+        if not self.usb_scanner.busy():
+            return
+        self.usb_scanner.cancel()
+        self.usb_status.configure(text="Scan USB annulé — lecture seule.")
+        log("Scan USB annulé par l'utilisateur.")
+
+    def _refresh_usb_ui(self) -> None:
+        listing = getattr(self, "usb_list", None)
+        if not self._alive(listing):
+            return
+        snapshot = self.usb_scanner.snapshot()
+        listing.set_rows(
+            [
+                {
+                    "name": item["name"],
+                    "size": utils.format_size(item["size"]),
+                    "modified": item["modified"],
+                    "_path": item["path"],
+                }
+                for item in snapshot.candidates
+            ]
+        )
+        count, total = snapshot.summary()
+        if snapshot.scanning:
+            text = (
+                f"SCAN USB EN COURS · {snapshot.scanned_files} fichiers · "
+                f"{utils.format_size(snapshot.scanned_bytes)} analysés"
+            )
+        elif count:
+            text = (
+                f"SCAN TERMINÉ · {count} fichier(s) · {utils.format_size(total)} "
+                "— résumé exact, aucun fichier modifié"
+            )
+        elif snapshot.error:
+            text = f"Erreur de scan USB : {snapshot.error}"
+        elif snapshot.started_at:
+            text = "Scan terminé sans candidat correspondant à la whitelist."
+        else:
+            text = "Prêt. Détecte un lecteur amovible puis lance un scan en lecture seule."
+        self.usb_status.configure(text=text)
+        enabled = "normal" if count and not snapshot.scanning else "disabled"
+        for name in ("usb_recycle_button", "usb_recycle_all_button"):
+            button = getattr(self, name, None)
+            if self._alive(button):
+                button.configure(state=enabled)
+
+    def _recycle_usb_selection(self) -> None:
+        path = self.selected_usb_file
+        if not path:
+            messagebox.showinfo(
+                tr("Sélection"), tr("Sélectionne un élément dans la liste."), parent=self,
+            )
+            return
+        snapshot = self.usb_scanner.snapshot()
+        count, total = snapshot.summary()
+        size = next(
+            (item["size"] for item in snapshot.candidates if item["path"] == path), 0
+        )
+        if not utils.is_path_safe(path):
+            log(f"USB corbeille refusée (chemin protégé) : {path}", "WARNING")
+            messagebox.showerror("USB", "Chemin protégé — opération refusée.", parent=self)
+            return
+        question = (
+            f"Résumé exact du scan : {count} fichier(s) · {utils.format_size(total)}.\n"
+            f"Sélection : 1 fichier · {utils.format_size(size)}.\n\n{path}\n\n"
+            f"{tr('Opération réversible.')}"
+        )
+        if not messagebox.askyesno(tr("Corbeille"), question, parent=self):
+            return
+        ok, message = storage.send_to_recycle_bin(path)
+        log(f"USB → corbeille : {path} ({utils.format_size(size)}) — {message}")
+        if ok:
+            self.usb_scanner.drop([path])
+            self.selected_usb_file = None
+        messagebox.showinfo(tr("Résultat"), ("OK — " if ok else "Échec — ") + message, parent=self)
+        self._refresh_usb_ui()
+
+    def _recycle_usb_all(self) -> None:
+        snapshot = self.usb_scanner.snapshot()
+        paths = list(snapshot.candidates)
+        count, total = snapshot.summary()
+        if not paths:
+            messagebox.showinfo(
+                tr("Sélection"), tr("Sélectionne un élément dans la liste."), parent=self,
+            )
+            return
+        question = (
+            f"Résumé exact du scan : {count} fichier(s) · {utils.format_size(total)}.\n"
+            f"Tous ces fichiers seront envoyés à la Corbeille Windows.\n\n"
+            f"{tr('Opération réversible.')}"
+        )
+        if not messagebox.askyesno(tr("Corbeille"), question, parent=self):
+            return
+        sent: list[str] = []
+        failures = 0
+        for item in paths:
+            path = item["path"]
+            ok, message = storage.send_to_recycle_bin(path)
+            if ok:
+                sent.append(path)
+                log(f"USB → corbeille : {path} ({utils.format_size(item['size'])})")
+            else:
+                failures += 1
+                log(f"USB corbeille échec : {path} — {message}", "WARNING")
+        self.usb_scanner.drop(sent)
+        self.selected_usb_file = None
+        messagebox.showinfo(
+            tr("Résultat"),
+            f"{len(sent)} fichier(s) envoyé(s) à la corbeille, {failures} échec(s).",
+            parent=self,
+        )
+        self._refresh_usb_ui()
 
     # ==================================================================
     # Widgets bureau
@@ -3578,25 +3927,27 @@ class TheGoldenCleanApp(ctk.CTk):
         actions = ctk.CTkFrame(card, fg_color="transparent")
         actions.grid(row=2, column=0, sticky="ew", padx=20, pady=(0, 18))
         ctk.CTkButton(
-            actions, text="ANALYSER LE STOCKAGE", font=FONT_SMALL,
-            fg_color=COLORS["accent"], hover_color=COLORS["accent_hover"],
+            actions, text=tr("ANALYSER LE STOCKAGE"), font=FONT_SMALL,
+            anchor=rtl_anchor(), fg_color=COLORS["accent"],
+            hover_color=COLORS["accent_hover"],
             text_color=COLORS["bg"], height=34, corner_radius=12,
             command=lambda: self.show_view("storage"),
         ).pack(side="left", padx=(0, 8))
         ctk.CTkButton(
-            actions, text="ANALYSER LES DOUBLONS", font=FONT_SMALL,
-            fg_color=tint(COLORS["green"], 0.18), hover_color=tint(COLORS["green"], 0.30),
+            actions, text=tr("ANALYSER LES DOUBLONS"), font=FONT_SMALL,
+            anchor=rtl_anchor(), fg_color=tint(COLORS["green"], 0.18),
+            hover_color=tint(COLORS["green"], 0.30),
             text_color=COLORS["green"], height=34, corner_radius=12,
             command=self._scan_duplicates,
         ).pack(side="left", padx=(0, 8))
         for label, command in (
-            ("EXPORTER TXT", self._export_log_txt),
-            ("EXPORTER JSON", self._export_log_json),
-            ("EXPORTER CSV", self._export_log_csv),
+            (tr("EXPORTER TXT"), self._export_log_txt),
+            (tr("EXPORTER JSON"), self._export_log_json),
+            (tr("EXPORTER CSV"), self._export_log_csv),
         ):
             ctk.CTkButton(
                 actions, text=label, font=FONT_SMALL, height=34, corner_radius=12,
-                fg_color=COLORS["panel_light"], border_width=1,
+                anchor=rtl_anchor(), fg_color=COLORS["panel_light"], border_width=1,
                 border_color=COLORS["border"], text_color=COLORS["text"],
                 command=command,
             ).pack(side="left", padx=(0, 8))
@@ -4055,11 +4406,49 @@ class TheGoldenCleanApp(ctk.CTk):
         )
         self.stats_chart.pack(fill="x", padx=16, pady=(0, 16))
 
+        # 5.3.0 — camembert réel : parts et pourcentages calculés depuis
+        # clean_history.json, catégorie déduite de "tache:<id>" (même resolver
+        # que les statistiques 30 jours).
+        donut_card = ctk.CTkFrame(
+            data, fg_color=COLORS["panel"], corner_radius=20,
+            border_width=1, border_color=COLORS["border"],
+        )
+        donut_card.grid(row=1, column=0, sticky="ew", pady=(12, 0))
+        donut_card.grid_columnconfigure((0, 1), weight=1)
+        ctk.CTkLabel(
+            donut_card, text=tr("OCTETS LIBÉRÉS PAR CATÉGORIE"), font=FONT_H3,
+            text_color=COLORS["text"], anchor=rtl_anchor(),
+        ).grid(row=0, column=0, columnspan=2, sticky="ew", padx=18, pady=(14, 6))
+        self.stat_donut = FreedDonut(
+            donut_card, height=190,
+            empty_text=tr("Aucun nettoyage pour le moment"),
+        )
+        self.stat_donut.grid(row=1, column=0, sticky="nsew", padx=(16, 8), pady=(0, 16))
+        legend = ctk.CTkScrollableFrame(
+            donut_card, height=190, fg_color="transparent"
+        )
+        legend.grid(row=1, column=1, sticky="nsew", padx=(8, 16), pady=(0, 16))
+        legend.grid_columnconfigure((0, 1, 2), weight=1)
+        for column, label in enumerate(("CATÉGORIE", "LIBÉRÉ", "%")):
+            ctk.CTkLabel(
+                legend, text=label, font=FONT_SMALL,
+                text_color=COLORS["text_muted"], anchor=rtl_anchor(),
+            ).grid(row=0, column=column, sticky="ew", padx=4, pady=(0, 4))
+        self.stat_donut_legend = legend
+        self.stat_donut_note = ctk.CTkLabel(
+            donut_card, text="", font=FONT_SMALL,
+            text_color=COLORS["text_muted"], anchor=rtl_anchor(),
+            justify=rtl_justify(),
+        )
+        self.stat_donut_note.grid(
+            row=2, column=0, columnspan=2, sticky="ew", padx=18, pady=(0, 12)
+        )
+
         day_card = ctk.CTkFrame(
             data, fg_color=COLORS["panel"], corner_radius=20,
             border_width=1, border_color=COLORS["border"],
         )
-        day_card.grid(row=1, column=0, sticky="ew", pady=(12, 0))
+        day_card.grid(row=2, column=0, sticky="ew", pady=(12, 0))
         ctk.CTkLabel(
             day_card, text="RÉPARTITION PAR JOUR", font=FONT_H3,
             text_color=COLORS["text"],
@@ -4079,7 +4468,7 @@ class TheGoldenCleanApp(ctk.CTk):
             data, fg_color=COLORS["panel"], corner_radius=20,
             border_width=1, border_color=COLORS["border"],
         )
-        cat_card.grid(row=2, column=0, sticky="ew", pady=(12, 0))
+        cat_card.grid(row=3, column=0, sticky="ew", pady=(12, 0))
         ctk.CTkLabel(
             cat_card, text="RÉPARTITION PAR CATÉGORIE", font=FONT_H3,
             text_color=COLORS["text"],
@@ -4137,45 +4526,99 @@ class TheGoldenCleanApp(ctk.CTk):
         self.stat_operations_label.configure(text=str(stats["operations"]))
         self.stat_days_label.configure(text=str(stats["active_days"]))
 
-        if stats["operations"] == 0:
-            self.stats_chart.set_points([])
-            self.stats_data_frame.pack_forget()
-            self.stats_empty_label.pack(fill="x", padx=24, pady=24)
-        else:
-            self.stats_empty_label.pack_forget()
-            self.stats_data_frame.pack(fill="x", padx=24, pady=(0, 24))
-            max_points = config.PERF_CHART_POINTS if self.performance_mode else config.STATS_DAYS
-            self.stats_chart.max_points = max_points
-            self.stats_chart.set_points(stats["points"][-max_points:])
-            self.stat_day_list.set_rows(
-                [
-                    {
-                        "date": item["date"],
-                        "operations": str(item["operations"]),
-                        "freed": utils.format_size(item["freed_bytes"]),
-                    }
-                    for item in stats["by_day"]
-                ]
+        # Le camembert lit TOUT l'historique (pas seulement 30 jours) ; les
+        # cartes 30 jours gardent leur propre fenêtre et leurs états vides.
+        self.stats_empty_label.pack_forget()
+        self.stats_data_frame.pack(fill="x", padx=24, pady=(0, 24))
+        max_points = config.PERF_CHART_POINTS if self.performance_mode else config.STATS_DAYS
+        self.stats_chart.max_points = max_points
+        self.stats_chart.set_points(stats["points"][-max_points:])
+        self.stat_day_list.set_rows(
+            [
+                {
+                    "date": item["date"],
+                    "operations": str(item["operations"]),
+                    "freed": utils.format_size(item["freed_bytes"]),
+                }
+                for item in stats["by_day"]
+            ]
+        )
+        self.stat_category_note.configure(
+            text=(
+                "Catégories déduites des tâches enregistrées. "
+                "Les opérations groupées ne sont pas ventilées."
+                if stats["by_category"]
+                else "Aucune catégorie attribuable : seules les opérations "
+                     "groupées ont été enregistrées."
             )
-            self.stat_category_note.configure(
-                text=(
-                    "Catégories déduites des tâches enregistrées. "
-                    "Les opérations groupées ne sont pas ventilées."
-                    if stats["by_category"]
-                    else "Aucune catégorie attribuable : seules les opérations "
-                         "groupées ont été enregistrées."
+        )
+        self.stat_category_list.set_rows(
+            [
+                {
+                    "category": item["category"],
+                    "operations": str(item["operations"]),
+                    "freed": utils.format_size(item["freed_bytes"]),
+                }
+                for item in stats["by_category"]
+            ]
+        )
+        self._refresh_donut(resolver)
+
+    def _refresh_donut(self, resolver) -> None:
+        """Camembert et légende : uniquement des données réelles d'historique."""
+        donut = getattr(self, "stat_donut", None)
+        if not self._alive(donut):
+            return
+        breakdown = clean_history.category_breakdown(resolver)
+        roles = ("accent", "green", "info", "purple", "orange", "pink", "danger", "warning")
+        slices: list[dict] = []
+        for index, item in enumerate(breakdown["categories"]):
+            role = CATEGORY_ROLES.get(item["category"], roles[index % len(roles)])
+            slices.append(
+                {
+                    "category": item["category"],
+                    "freed_bytes": item["freed_bytes"],
+                    "percent": item["percent"],
+                    "color": COLORS.get(role, COLORS["accent"]),
+                }
+            )
+        # Le centre affiche la somme des parts attribuées (dénominateur des %).
+        donut.set_slices(slices, breakdown["attributed_freed"])
+        if breakdown["operations"] == 0:
+            donut.empty_label.configure(text=tr("Aucun nettoyage pour le moment"))
+        elif not slices:
+            donut.empty_label.configure(
+                text="Aucune catégorie attribuable : seules les opérations "
+                     "groupées ont été enregistrées."
+            )
+
+        legend = self.stat_donut_legend
+        for child in list(legend.winfo_children()):
+            if getattr(child, "_tgc_dynamic", False):
+                child.destroy()
+        for row, item in enumerate(slices, start=1):
+            for column, value in enumerate(
+                (
+                    item["category"],
+                    utils.format_size(item["freed_bytes"]),
+                    f"{item['percent']:g} %",
                 )
+            ):
+                label = ctk.CTkLabel(
+                    legend, text=value, font=FONT_SMALL,
+                    text_color=COLORS["text"] if column == 0 else COLORS["text_muted"],
+                    anchor=rtl_anchor(),
+                )
+                label._tgc_dynamic = True  # type: ignore[attr-defined]
+                label.grid(row=row, column=column, sticky="ew", padx=4, pady=1)
+        unattributed = breakdown["unattributed_freed"]
+        self.stat_donut_note.configure(
+            text=(
+                "Les opérations groupées ("
+                f"{utils.format_size(unattributed)}) ne sont pas ventilées."
+                if unattributed > 0 else ""
             )
-            self.stat_category_list.set_rows(
-                [
-                    {
-                        "category": item["category"],
-                        "operations": str(item["operations"]),
-                        "freed": utils.format_size(item["freed_bytes"]),
-                    }
-                    for item in stats["by_category"]
-                ]
-            )
+        )
 
     # ------------------------------------------------------------------
     # Doublons (lecture seule, suppression par la Corbeille uniquement)
@@ -4443,15 +4886,16 @@ class TheGoldenCleanApp(ctk.CTk):
 
     def _build_log(self, parent: ctk.CTkFrame) -> None:
         parent.grid_columnconfigure(0, weight=1)
-        parent.grid_rowconfigure(2, weight=1)
+        parent.grid_rowconfigure(3, weight=1)
         toolbar = ctk.CTkFrame(parent, fg_color="transparent")
         toolbar.grid(row=0, column=0, sticky="ew", pady=(0, 6))
         ctk.CTkButton(
-            toolbar, text="ACTUALISER", height=32, font=FONT_SMALL,
-            fg_color=COLORS["panel_light"], command=self._refresh_log,
+            toolbar, text=tr("ACTUALISER"), height=32, font=FONT_SMALL,
+            anchor=rtl_anchor(), fg_color=COLORS["panel_light"],
+            command=self._refresh_log,
         ).pack(side="left", padx=(0, 6))
         ctk.CTkButton(
-            toolbar, text="OUVRIR LE DOSSIER", height=32, font=FONT_SMALL,
+            toolbar, text=tr("OUVRIR LE DOSSIER"), height=32, font=FONT_SMALL,
             fg_color=COLORS["panel_light"],
             command=lambda: utils.open_in_explorer(config.APP_DATA),
         ).pack(side="left")
@@ -4491,15 +4935,189 @@ class TheGoldenCleanApp(ctk.CTk):
         )
         self.log_category_combo.pack(side="left", padx=(0, 6))
         ctk.CTkButton(
-            filters, text="TOUT AFFICHER", height=32, font=FONT_SMALL,
+            filters, text=tr("TOUT AFFICHER"), height=32, font=FONT_SMALL,
             fg_color=COLORS["panel_light"], border_width=1,
             border_color=COLORS["border"], text_color=COLORS["text"],
             command=self._clear_log_filters,
         ).pack(side="right")
+
+        # 5.3.0 — calendrier du journal : mois navigable, données réelles
+        # (horodatages de clean_history.json et lignes du journal local).
+        today = datetime.now()
+        self.calendar_year, self.calendar_month = today.year, today.month
+        self.calendar_selected_day: int | None = None
+        cal = ctk.CTkFrame(
+            parent, fg_color=COLORS["panel"], corner_radius=14,
+            border_width=1, border_color=COLORS["border"],
+        )
+        cal.grid(row=2, column=0, sticky="ew", pady=(0, 10))
+        for column in range(7):
+            cal.grid_columnconfigure(column, weight=1, uniform="tgc-calendar")
+        cal_header = ctk.CTkFrame(cal, fg_color="transparent")
+        cal_header.grid(row=0, column=0, columnspan=7, sticky="ew", padx=12, pady=(10, 4))
+        self.calendar_month_label = ctk.CTkLabel(
+            cal_header, text="", font=FONT_H3, text_color=COLORS["text"],
+            anchor=rtl_anchor(),
+        )
+        self.calendar_month_label.pack(side="left")
+        self.calendar_total_label = ctk.CTkLabel(
+            cal_header, text="", font=FONT_SMALL,
+            text_color=COLORS["text_muted"], anchor=rtl_anchor(),
+        )
+        self.calendar_total_label.pack(side="left", padx=(12, 0))
+        for label, command in (
+            ("◀", lambda: self._calendar_shift(-1)),
+            (tr("MOIS COURANT"), self._calendar_today),
+            ("▶", lambda: self._calendar_shift(1)),
+        ):
+            ctk.CTkButton(
+                cal_header, text=label, width=40 if label in ("◀", "▶") else 110,
+                height=26, font=FONT_SMALL,
+                fg_color=COLORS["panel_light"], border_width=1,
+                border_color=COLORS["border"], text_color=COLORS["text"],
+                command=command,
+            ).pack(side="right", padx=(4, 0))
+        for column, weekday in enumerate(("LUN", "MAR", "MER", "JEU", "VEN", "SAM", "DIM")):
+            ctk.CTkLabel(
+                cal, text=weekday, font=FONT_SMALL,
+                text_color=COLORS["text_muted"], anchor="center",
+            ).grid(row=1, column=column, sticky="ew", padx=2)
+        self.calendar_day_buttons: list[ctk.CTkButton] = []
+        for index in range(42):
+            button = ctk.CTkButton(
+                cal, text="", height=28, width=48, font=FONT_SMALL,
+                fg_color="transparent", text_color=COLORS["text"],
+                hover_color=COLORS["panel_light"], corner_radius=8,
+                state="disabled", command=lambda slot=index: self._calendar_pick(slot),
+            )
+            button.grid(row=2 + index // 7, column=index % 7, sticky="ew", padx=2, pady=1)
+            self.calendar_day_buttons.append(button)
+        self.calendar_detail = ctk.CTkTextbox(
+            cal, height=78, font=FONT_SMALL,
+            fg_color=COLORS["bg"], text_color=COLORS["text_muted"],
+        )
+        self.calendar_detail.grid(
+            row=8, column=0, columnspan=7, sticky="ew", padx=12, pady=(6, 10)
+        )
+        self.calendar_detail.configure(state="disabled")
+
         self.log_box = ctk.CTkTextbox(
             parent, font=FONT_MONO, fg_color=COLORS["bg"], text_color=COLORS["text_muted"]
         )
-        self.log_box.grid(row=2, column=0, sticky="nsew")
+        self.log_box.grid(row=3, column=0, sticky="nsew")
+
+    # ------------------------------------------------------------------
+    # Calendrier du journal (horodatages réels, aucune donnée factice)
+    # ------------------------------------------------------------------
+    def _calendar_shift(self, delta: int) -> None:
+        month = self.calendar_month + delta
+        year = self.calendar_year
+        while month < 1:
+            month += 12
+            year -= 1
+        while month > 12:
+            month -= 12
+            year += 1
+        self.calendar_year, self.calendar_month = year, month
+        self.calendar_selected_day = None
+        self._refresh_calendar()
+
+    def _calendar_today(self) -> None:
+        today = datetime.now()
+        self.calendar_year, self.calendar_month = today.year, today.month
+        self.calendar_selected_day = None
+        self._refresh_calendar()
+
+    def _refresh_calendar(self) -> None:
+        buttons = getattr(self, "calendar_day_buttons", None)
+        if not buttons:
+            return
+        log_source = ""
+        try:
+            log_source = utils.read_log(limit=1000)
+        except Exception:
+            log_source = ""
+        data = clean_history.calendar_month(
+            self.calendar_year, self.calendar_month, _parse_log_entries(log_source)
+        )
+        self.calendar_data = data
+        self.calendar_slots: dict[int, int] = {}
+        self.calendar_month_label.configure(text=data["label"])
+        self.calendar_total_label.configure(
+            text=(
+                f"{data['total_cleanings']} nettoyages  ·  "
+                f"{utils.format_size(data['total_freed'])} libérés"
+            )
+        )
+        first_slot = datetime(self.calendar_year, self.calendar_month, 1).weekday()
+        last_day = calendar.monthrange(self.calendar_year, self.calendar_month)[1]
+        for slot, button in enumerate(buttons):
+            day = slot - first_slot + 1
+            bucket = data["days"].get(day)
+            button.configure(
+                text="", state="disabled", fg_color="transparent",
+                text_color=COLORS["text"], border_width=0,
+            )
+            if not 1 <= day <= last_day:
+                continue
+            self.calendar_slots[slot] = day
+            text = str(day)
+            if bucket:
+                text = f"{day}\n{utils.format_size(bucket['freed_bytes'])}"
+            button.configure(text=text, state="normal")
+            if day == self.calendar_selected_day:
+                button.configure(
+                    fg_color=COLORS["accent"], text_color=COLORS["bg"], border_width=1,
+                    border_color=COLORS["text"],
+                )
+            elif bucket:
+                button.configure(
+                    fg_color=tint(COLORS["accent"], 0.18), text_color=COLORS["accent"],
+                )
+            attach_tooltip(
+                button,
+                (
+                    f"{bucket['cleanings']} nettoyages · "
+                    f"{utils.format_size(bucket['freed_bytes'])} · "
+                    f"{bucket['log_count']} lignes de journal"
+                    if bucket else ""
+                ),
+            )
+        if self.calendar_selected_day is not None:
+            self._render_calendar_day(self.calendar_selected_day)
+
+    def _calendar_pick(self, slot: int) -> None:
+        day = getattr(self, "calendar_slots", {}).get(slot)
+        if day is None:
+            return
+        self.calendar_selected_day = day
+        self._refresh_calendar()
+
+    def _render_calendar_day(self, day: int) -> None:
+        box = getattr(self, "calendar_detail", None)
+        if not self._alive(box):
+            return
+        data = getattr(self, "calendar_data", {})
+        bucket = data.get("days", {}).get(day)
+        box.configure(state="normal")
+        box.delete("1.0", "end")
+        if not bucket or not bucket["entries"]:
+            box.insert("1.0", tr("Aucune activité ce jour"))
+        else:
+            lines = []
+            for entry in bucket["entries"]:
+                if entry["kind"] == "nettoyage":
+                    lines.append(
+                        f"{entry['time']}  NETTOYAGE  {entry['label']}  "
+                        f"{utils.format_size(entry['freed_bytes'])} · "
+                        f"{entry['deleted_count']} fichiers"
+                    )
+                else:
+                    lines.append(
+                        f"{entry['time']}  JOURNAL  {entry['label']}  {entry['detail']}"
+                    )
+            box.insert("1.0", "\n".join(lines))
+        box.configure(state="disabled")
 
     def _on_log_filter_change(self, *_args) -> None:
         """Debounce aligné sur le mode performance (jamais de calcul lourd par frappe)."""
@@ -4599,8 +5217,8 @@ class TheGoldenCleanApp(ctk.CTk):
         ).pack(pady=(0, 12))
         ctk.CTkButton(
             card,
-            text="VÉRIFIER LES MISES À JOUR",
-            font=FONT_BUTTON,
+            text=tr("VÉRIFIER LES MISES À JOUR"),
+            anchor=rtl_anchor(), font=FONT_BUTTON,
             fg_color=COLORS["accent"],
             hover_color=COLORS["accent_hover"],
             text_color=COLORS["bg"],
@@ -4632,7 +5250,8 @@ class TheGoldenCleanApp(ctk.CTk):
             ("Bleu Nuit", "Night"), ("Custom", "Custom"),
         ):
             button = ctk.CTkButton(
-                appearance_row, text=label, width=110, height=34, font=FONT_BODY,
+                appearance_row, text=tr(label), width=110, height=34,
+                anchor=rtl_anchor(), font=FONT_BODY,
                 command=lambda selected_mode=mode: self._set_appearance(selected_mode),
             )
             button.pack(side="left", padx=(0, 8))
@@ -4715,24 +5334,74 @@ class TheGoldenCleanApp(ctk.CTk):
         ).pack(pady=(0, 12))
 
         ctk.CTkLabel(
-            card, text="RENDU", font=FONT_H2, text_color=COLORS["text"]
+            card, text=tr("RENDU"), font=FONT_H2, text_color=COLORS["text"]
         ).pack(pady=(10, 6))
         self.low_ink_button = ctk.CTkButton(
-            card, text="FAIBLE ENCRE", height=36, width=260, font=FONT_BODY,
-            corner_radius=10, command=self._toggle_low_ink,
+            card, text=tr("FAIBLE ENCRE"), height=36, width=260, font=FONT_BODY,
+            anchor=rtl_anchor(), corner_radius=10, command=self._toggle_low_ink,
         )
         self.low_ink_button.pack(pady=(0, 4))
         self._refresh_low_ink_ui()
+        attach_tooltip(
+            self.low_ink_button,
+            "Unis, pas de dégradés ni de halos. Compatible avec les 3 thèmes "
+            "et le mode performance — nettoyage et monitoring inchangés.",
+        )
         ctk.CTkLabel(
             card,
             text="Unis, pas de dégradés ni de halos. Compatible avec les 3 thèmes "
                  "et le mode performance — nettoyage et monitoring inchangés.",
             font=FONT_SMALL, text_color=COLORS["text_muted"],
-            justify="left", anchor="w",
+            justify=rtl_justify(), anchor=rtl_anchor(),
+        ).pack(pady=(0, 6))
+
+        self.high_contrast_button = ctk.CTkButton(
+            card, text=tr("CONTRASTE ÉLEVÉ"), height=36, width=260,
+            font=FONT_BODY, anchor=rtl_anchor(), corner_radius=10,
+            command=self._toggle_high_contrast,
+        )
+        self.high_contrast_button.pack(pady=(0, 4))
+        self._refresh_high_contrast_ui()
+        attach_tooltip(
+            self.high_contrast_button,
+            "Contraste renforcé : compatible avec tous les thèmes et le rendu plat.",
+        )
+        ctk.CTkLabel(
+            card,
+            text="Contraste renforcé : compatible avec tous les thèmes et le rendu plat.",
+            font=FONT_SMALL, text_color=COLORS["text_muted"],
+            justify=rtl_justify(), anchor=rtl_anchor(),
         ).pack(pady=(0, 12))
 
         ctk.CTkLabel(
-            card, text="PRÉFÉRENCES", font=FONT_H2, text_color=COLORS["text"]
+            card, text=tr("LANGUE"), font=FONT_H3, text_color=COLORS["text"]
+        ).pack(pady=(4, 6))
+        language_row = ctk.CTkFrame(card, fg_color="transparent")
+        self.language_buttons: dict[str, ctk.CTkButton] = {}
+        for code, label in (("fr", "Français"), ("ar", "العربية")):
+            button = ctk.CTkButton(
+                language_row, text=label, width=110, height=32,
+                font=FONT_SMALL, anchor=rtl_anchor(), corner_radius=10,
+                command=lambda value=code: self._toggle_language(value),
+            )
+            button.pack(side="left", padx=(0, 8))
+            self.language_buttons[code] = button
+        self._refresh_language_ui()
+        attach_tooltip(
+            self.language_buttons["ar"],
+            "Français par défaut. Le RTL natif n'est pas pris en charge par Tkinter.",
+        )
+        language_row.pack(pady=(0, 4))
+        ctk.CTkLabel(
+            card,
+            text="Français par défaut. Tkinter ne gère pas le RTL natif : "
+                 "seuls les libellés sont alignés à droite en arabe.",
+            font=FONT_SMALL, text_color=COLORS["text_muted"],
+            justify=rtl_justify(), anchor=rtl_anchor(),
+        ).pack(pady=(0, 12))
+
+        ctk.CTkLabel(
+            card, text=tr("PRÉFÉRENCES"), font=FONT_H2, text_color=COLORS["text"]
         ).pack(pady=(10, 6))
         preferences_row = ctk.CTkFrame(card, fg_color="transparent")
         preferences_row.pack(pady=(0, 4))
@@ -4952,7 +5621,7 @@ class TheGoldenCleanApp(ctk.CTk):
         if not _dev_semver_ok(pc_new) or not _dev_semver_ok(android_new):
             messagebox.showerror(
                 "Versions",
-                "Utilise une version stable au format X.Y.Z (ex. 5.2.0).\n"
+                "Utilise une version stable au format X.Y.Z (ex. 5.3.0).\n"
                 "Aucun suffixe bêta / rc n'est accepté.",
                 parent=self,
             )
@@ -5284,7 +5953,7 @@ class TheGoldenCleanApp(ctk.CTk):
         ).pack(side="left")
         ctk.CTkEntry(
             version_row, textvariable=self.dev_pc_next_var, width=110, height=34,
-            font=FONT_SMALL, placeholder_text="5.2.0",
+            font=FONT_SMALL, placeholder_text="5.3.0",
         ).pack(side="left", padx=(6, 14))
         ctk.CTkLabel(
             version_row, text="ANDROID", font=FONT_SMALL, text_color=COLORS["text_muted"]

@@ -33,6 +33,7 @@ METRICS: dict[str, dict] = {
 
 PERFORMANCE_MODE = False  # rafraîchissement allégé, sans couper le monitoring
 LOW_INK = False  # rendu plat (faible encre), sans couper le monitoring
+HIGH_CONTRAST = False  # contraste renforcé, sans couper le monitoring
 WIDGET_REFRESH_MS = 700
 
 
@@ -46,6 +47,12 @@ def set_low_ink(enabled: bool) -> None:
     """Active le rendu plat des widgets (opacité pleine, pas de dégradé)."""
     global LOW_INK
     LOW_INK = bool(enabled)
+
+
+def set_high_contrast(enabled: bool) -> None:
+    """Active le contraste renforcé des widgets (opacité pleine, pas de halo)."""
+    global HIGH_CONTRAST
+    HIGH_CONTRAST = bool(enabled)
 
 
 def widget_refresh_ms() -> int:
@@ -128,7 +135,7 @@ class WidgetControl(ctk.CTkToplevel):
         self.widget_ref = widget
         self.overrideredirect(True)
         self.attributes("-topmost", True)
-        self.attributes("-alpha", 1.0 if LOW_INK else 0.95)
+        self.attributes("-alpha", 1.0 if (LOW_INK or HIGH_CONTRAST) else 0.95)
         self.configure(fg_color=COLORS["panel"])
         self.geometry(f"116x164+{max(6, widget.winfo_x() - 122)}+{max(6, widget.winfo_y())}")
 
@@ -284,9 +291,9 @@ class DesktopWidget(ctk.CTkToplevel):
 
     def _apply_opacity(self) -> None:
         value = float(self.settings.get("opacity", 0.92))
-        if LOW_INK:
-            # Faible encre = aucune transparence, même si un widget a été
-            # réglé opaque à 40 % auparavant (réglage conservé tel quel).
+        if LOW_INK or HIGH_CONTRAST:
+            # Faible encre / contraste renforcé = aucune transparence, même si
+            # un widget a été réglé opaque à 40 % auparavant (réglage conservé).
             self.attributes("-alpha", 1.0)
         else:
             self.attributes("-alpha", max(0.12, min(1.0, value)))

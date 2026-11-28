@@ -11,6 +11,8 @@ la palette choisie sans toucher aux palettes d'origine. Le 4e mode « Custom »
 utilise trois couleurs strictement validées (#RRGGBB) et garde des couleurs
 sémantiques sûres (danger, succès, information) dérivées des palettes stables.
 La taille des polices est centralisée dans ``scaled_font()`` (1.0 / 1.15 / 1.30).
+Le contraste renforcé (5.3.0) utilise une palette dédiée par mode, cumulable
+avec faible encre et performance, sans changer les comportements applicatifs.
 """
 
 from __future__ import annotations
@@ -36,6 +38,53 @@ PALETTES = {
     "Custom": CUSTOM_PALETTE,
 }
 
+# ---------------------------------------------------------------------------
+# Contraste renforcé : une palette dédiée par mode, jamais une simple opacity.
+# Fonds quasi purs, texte/bordures extremes et couleurs sémantiques saturées.
+# Le mode Custom conserve les couleurs choisies mais force des oppositions lisibles.
+# ---------------------------------------------------------------------------
+LIGHT_HC_PALETTE = dict(LIGHT_PALETTE)
+LIGHT_HC_PALETTE.update(
+    {
+        "accent": "#6B4A00", "accent_hover": "#4A3200",
+        "green": "#005E3D", "purple": "#5A3A00", "pink": "#8A2E00",
+        "orange": "#7A4E00", "danger": "#A00000", "danger_hover": "#7A0000",
+        "warning": "#7A4E00", "info": "#004E8C",
+        "bg": "#FFFFFF", "panel": "#FFFFFF", "panel_light": "#EFEFEF",
+        "border": "#000000", "text": "#000000", "text_muted": "#2E2E2E",
+    }
+)
+DARK_HC_PALETTE = dict(DARK_PALETTE)
+DARK_HC_PALETTE.update(
+    {
+        "accent": "#FFD400", "accent_hover": "#FFF07A",
+        "green": "#55FFB0", "purple": "#FFD400", "pink": "#FFB08A",
+        "orange": "#FFB300", "danger": "#FF6B6B", "danger_hover": "#FF9090",
+        "warning": "#FFB300", "info": "#9CCBFF",
+        "bg": "#000000", "panel": "#080808", "panel_light": "#181818",
+        "border": "#FFFFFF", "text": "#FFFFFF", "text_muted": "#E6E6E6",
+    }
+)
+NIGHT_HC_PALETTE = dict(NIGHT_PALETTE)
+NIGHT_HC_PALETTE.update(
+    {
+        "accent": "#FFD400", "accent_hover": "#FFF07A",
+        "green": "#55FFB0", "purple": "#FFD400", "pink": "#FFB08A",
+        "orange": "#FFB300", "danger": "#FF6B6B", "danger_hover": "#FF9090",
+        "warning": "#FFB300", "info": "#A8D8FF",
+        "bg": "#00060F", "panel": "#071122", "panel_light": "#10203A",
+        "border": "#FFFFFF", "text": "#FFFFFF", "text_muted": "#E4EEFF",
+    }
+)
+CUSTOM_HC_PALETTE = dict(LIGHT_HC_PALETTE)
+
+HC_PALETTES = {
+    "Light": LIGHT_HC_PALETTE,
+    "Dark": DARK_HC_PALETTE,
+    "Night": NIGHT_HC_PALETTE,
+    "Custom": CUSTOM_HC_PALETTE,
+}
+
 # CustomTkinter ne connaît que light/dark/system : "Bleu Nuit" et les fonds
 # sombres personnalisés demandent le mode sombre à CTk, tout en gardant le
 # nom TGC côté application.
@@ -58,6 +107,24 @@ def current_mode() -> str:
 def is_low_ink() -> bool:
     """Le rendu plat (faible encre) est-il persistant ?"""
     return settings.get_low_ink()
+
+
+def is_high_contrast() -> bool:
+    """Le contraste renforcé est-il persistant ?"""
+    return settings.get_high_contrast()
+
+
+def apply_high_contrast(enabled: bool, persist: bool = True) -> bool:
+    """Active le contraste renforcé puis réapplique le thème courant.
+
+    La notification aux listeners est identique à celle d'un changement
+    d'apparence : l'interface respecte donc les mêmes gardes et la
+    reconstruction différée pendant un nettoyage ou un scan.
+    """
+    value = settings.set_high_contrast(enabled) if persist else bool(enabled)
+    apply_theme(persist=False)
+    log(f"Contraste renforcé : {'activé' if value else 'désactivé'}.")
+    return value
 
 
 def font_scale() -> float:
@@ -136,6 +203,25 @@ def refresh_custom_palette() -> dict:
     )
     CUSTOM_PALETTE.clear()
     CUSTOM_PALETTE.update(base)
+    # Palette Custom à contraste renforcé : les trois couleurs choisies restent
+    # la source, mais le texte et les bordures deviennent des oppositions fortes.
+    semantic = dict(DARK_HC_PALETTE if dark else LIGHT_HC_PALETTE)
+    strong_text = "#FFFFFF" if dark else "#000000"
+    custom_hc = dict(semantic)
+    custom_hc.update(
+        {
+            "accent": _mix(accent, strong_text, 0.15),
+            "accent_hover": accent,
+            "bg": bg,
+            "panel": bg,
+            "panel_light": _mix(bg, strong_text, 0.10),
+            "border": strong_text,
+            "text": strong_text,
+            "text_muted": _mix(strong_text, bg, 0.15),
+        }
+    )
+    CUSTOM_HC_PALETTE.clear()
+    CUSTOM_HC_PALETTE.update(custom_hc)
     CTK_MODES["Custom"] = "dark" if dark else "light"
     return CUSTOM_PALETTE
 
@@ -151,7 +237,7 @@ def palette_for(mode: str | None = None) -> dict:
     target = settings.normalize_appearance(mode if mode is not None else current_mode())
     if target == "Custom":
         refresh_custom_palette()
-    colors = dict(PALETTES[target])
+    colors = dict(HC_PALETTES[target] if is_high_contrast() else PALETTES[target])
     if is_low_ink():
         colors["panel"] = colors["bg"]
         colors["panel_light"] = colors["bg"]

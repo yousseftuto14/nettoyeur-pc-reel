@@ -24,6 +24,8 @@ DEFAULTS = {
     "custom_text": "#3A2E10",    # texte lisible sur l'ivoire
     "font_scale": 1.0,           # 1.0 / 1.15 / 1.30, jamais au-delà
     "kiosk_mode": False,         # plein écran réversible, PAS un verrouillage
+    "high_contrast": False,      # contraste renforcé, cumulable avec tous les modes
+    "language": "fr",            # "fr" (défaut) ou "ar" ; RTL partiel, voir i18n.py
 }
 
 APPEARANCE_MODES = ("Light", "Dark", "Night", "Custom")
@@ -149,6 +151,42 @@ def set_low_ink(enabled: bool) -> bool:
     value = bool(enabled)
     data = load()
     data["low_ink"] = value
+    save(data)
+    return value
+
+
+def get_high_contrast() -> bool:
+    """Contraste renforcé persistant (cumulable avec les 4 modes)."""
+    return bool(load().get("high_contrast", False))
+
+
+def set_high_contrast(enabled: bool) -> bool:
+    """Persiste le contraste renforcé et retourne son nouvel état."""
+    value = bool(enabled)
+    data = load()
+    data["high_contrast"] = value
+    save(data)
+    return value
+
+
+def normalize_language(value) -> str:
+    """N'accepte que ``fr`` et ``ar`` ; le français reste le défaut."""
+    text = str(value or "").strip().lower()
+    if text in ("ar", "arabe", "arabic", "العربية"):
+        return "ar"
+    return "fr"
+
+
+def get_language() -> str:
+    """Langue persistante de l'interface (fr par défaut)."""
+    return normalize_language(load().get("language", "fr"))
+
+
+def set_language(lang: str) -> str:
+    """Persiste la langue et retourne la valeur normalisée."""
+    value = normalize_language(lang)
+    data = load()
+    data["language"] = value
     save(data)
     return value
 

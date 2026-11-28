@@ -21,6 +21,10 @@ if TYPE_CHECKING:  # évite un import circulaire avec cleaner
 
 HISTORY_FILE: Path = config.CLEAN_HISTORY_FILE
 MAX_ENTRIES = 300
+FRENCH_MONTHS = (
+    "", "janvier", "février", "mars", "avril", "mai", "juin",
+    "juillet", "août", "septembre", "octobre", "novembre", "décembre",
+)
 _LOCK = threading.Lock()
 
 
@@ -194,4 +198,131 @@ def stats_30_days(days: int | None = None, category_resolver=None) -> dict:
             by_category.values(), key=lambda item: item["freed_bytes"], reverse=True
         ),
         "points": points,
+    }
+
+
+def category_breakdown(category_resolver=None) -> dict:
+    """Ventilation réelle de tout l'historique, pour le camembert.
+
+    La catégorie est déduite exactement comme dans ``stats_30_days`` : seule
+    une source ``tache:<id>`` connue du resolver est attribuée. Les pourcentages
+    sont calculés sur les octets *attribués* (dénominateur explicite) ; les
+    opérations groupées sont comptées à part, jamais réparties au hasard.
+    """
+    with _LOCK:
+        entries = load()
+
+    total = attributed = operations = attributed_operations = 0
+    by_category: dict[str, dict] = {}
+
+    for entry in entries:
+        freed = max(0, int(entry["freed_bytes"]))
+        total += freed
+        operations += 1
+        category = (
+            category_resolver(entry.get("source", "")) if category_resolver else None
+        )
+        if not category:
+            continue
+        attributed += freed
+        attributed_operations += 1
+        bucket = by_category.setdefault(
+            str(category), {"category": str(category), "freed_bytes": 0, "operations": 0}
+        )
+        bucket["freed_bytes"] += freed
+        bucket["operations"] += 1
+
+    categories = sorted(
+        by_category.values(), key=lambda item: item["freed_bytes"], reverse=True
+    )
+    for item in categories:
+        item["percent"] = (
+            round(item["freed_bytes"] / attributed * 100, 1) if attributed else 0.0
+        )
+
+    return {
+        "total_freed": total,
+        "operations": operations,
+        "attributed_freed": attributed,
+        "attributed_operations": attributed_operations,
+        "unattributed_freed": total - attributed,
+        "categories": categories,
+    }
+
+
+def calendar_month(year: int, month: int, log_entries=None) -> dict:
+    """Vue mensuelle réelle : nettoyages de l'historique + lignes du journal.
+
+    ``log_entries`` accepte des dictionaries ``{horodatage, action, detail}``
+    déjà parsés par l'interface (journal local). Aucune date ni aucun octet
+    n'est fabriqué : les jours sans donnée restent vides.
+    """
+    year, month = int(year), int(month)
+    days: dict[int, dict] = {}
+
+    def bucket_for(day_number: int) -> dict:
+        return days.setdefault(
+            int(day_number),
+            {
+                "day": int(day_number),
+                "freed_bytes": 0,
+                "cleanings": 0,
+                "log_count": 0,
+                "entries": [],
+            },
+        )
+
+    with _LOCK:
+        entries = load()
+    for entry in entries:
+        day = _entry_day(entry)
+        if day is None or day.year != year or day.month != month:
+            continue
+        bucket = bucket_for(day.day)
+        bucket["freed_bytes"] += max(0, int(entry["freed_bytes"]))
+        bucket["cleanings"] += 1
+        bucket["entries"].append(
+            {
+                "time": str(entry.get("timestamp", ""))[11:19],
+                "kind": "nettoyage",
+                "label": str(entry.get("source", "nettoyage")),
+                "detail": "",
+                "freed_bytes": max(0, int(entry["freed_bytes"])),
+                "deleted_count": max(0, int(entry.get("deleted_count", 0) or 0)),
+                "tasks": max(0, int(entry.get("tasks", 0) or 0)),
+            }
+        )
+
+    for item in log_entries or ():
+        if not isinstance(item, dict):
+            continue
+        day = _entry_day({"timestamp": str(item.get("horodatage", ""))})
+        if day is None or day.year != year or day.month != month:
+            continue
+        bucket = bucket_for(day.day)
+        bucket["log_count"] += 1
+        bucket["entries"].append(
+            {
+                "time": str(item.get("horodatage", ""))[11:19],
+                "kind": "journal",
+                "label": str(item.get("action", "")),
+                "detail": str(item.get("detail", "")),
+                "freed_bytes": 0,
+                "deleted_count": 0,
+                "tasks": 0,
+            }
+        )
+
+    for bucket in days.values():
+        bucket["entries"].sort(key=lambda row: row.get("time", ""))
+
+    return {
+        "year": year,
+        "month": month,
+        "label": (
+            f"{FRENCH_MONTHS[month]} {year}" if 1 <= month <= 12 else str(month)
+        ),
+        "days": days,
+        "total_freed": sum(item["freed_bytes"] for item in days.values()),
+        "total_cleanings": sum(item["cleanings"] for item in days.values()),
     }

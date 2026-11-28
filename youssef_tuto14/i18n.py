@@ -1,0 +1,239 @@
+"""Traduction FR/AR de l'interface The Golden Clean.
+
+Le français reste la langue par défaut. ``tr(texte_fr)`` retourne la traduction
+arabe connue, sinon le texte français d'origine : aucune clé manquante ne
+peut donc casser l'interface. La langue est persistée dans settings.json.
+
+LIMITE HONNÊTE DU RTL : Tkinter/CustomTkinter ne gèrent pas le bidirectionnel
+natif (shaping des lettres arabes, ordre visuel des chiffres, miroir complet
+des conteneurs). Ce module aligne les libellés à droite quand le widget le
+permet (``anchor()`` / ``justify()``) et traduit les textes visibles ciblés ;
+il ne prétend PAS fournir un RTL intégral. Voir NOTES_5.3.0.md.
+"""
+
+from __future__ import annotations
+
+from . import settings
+from .utils import log
+
+# La clé est le texte français réellement affiché par l'application.
+TRANSLATIONS: dict[str, str] = {
+    # Navigation
+    "MONITORING": "المراقبة",
+    "PROCESSUS": "العمليات",
+    "NETTOYAGE": "التنظيف",
+    "DÉMARRAGE": "بدء التشغيل",
+    "STOCKAGE": "التخزين",
+    "WIDGETS BUREAU": "أدوات سطح المكتب",
+    "OUTILS": "الأدوات",
+    "STATISTIQUES": "الإحصائيات",
+    "JOURNAL": "السجل",
+    "À PROPOS": "حول",
+    "CONSOLE DEV": "وحدة المطور",
+    # Titres d'onglets
+    "Centre de contrôle": "مركز التحكم",
+    "Processus & mémoire": "العمليات والذاكرة",
+    "Nettoyage intégral": "تنظيف شامل",
+    "Démarrage système": "بدء تشغيل النظام",
+    "Analyse du stockage": "تحليل التخزين",
+    "Widgets du bureau": "أدوات سطح المكتب",
+    "Outils avancés": "أدوات متقدمة",
+    "Statistiques · 30 jours": "إحصائيات · 30 يوماً",
+    "Journal des opérations": "سجل العمليات",
+    "Signature": "التوقيع",
+    "Console dev · suivi & publication": "وحدة المطور · المتابعة والنشر",
+    # En-tête et actions principales
+    "RECHERCHE GLOBALE": "بحث عام",
+    "● LIVE": "● مباشر",
+    "QUITTER LE MODE KIOSQUE": "الخروج من وضع العرض",
+    "SYSTÈME PROTÉGÉ  ·  aucun fichier Windows, antivirus ou pare-feu modifié":
+        "نظام محمي · لا يتم تعديل أي ملف Windows أو مضاد فيروسات أو جدار حماية",
+    "ACTUALISER": "تحديث",
+    "NETTOYER LA SÉLECTION": "تنظيف المحدد",
+    "SCANNER MON PROFIL": "فحص ملفي الشخصي",
+    "CHOISIR UN DOSSIER": "اختيار مجلد",
+    "ARRÊTER": "إيقاف",
+    "OUVRIR": "فتح",
+    "→ CORBEILLE": "→ سلة المحذوفات",
+    "ANALYSER LE STOCKAGE": "تحليل التخزين",
+    "ANALYSER LES DOUBLONS": "تحليل الملفات المكررة",
+    "EXPORTER TXT": "تصدير TXT",
+    "EXPORTER JSON": "تصدير JSON",
+    "EXPORTER CSV": "تصدير CSV",
+    "OUVRIR LE DOSSIER": "فتح المجلد",
+    "TOUT AFFICHER": "عرض الكل",
+    "APPLIQUER": "تطبيق",
+    "APPLIQUER LES FILTRES": "تطبيق المرشحات",
+    "RÉINITIALISER": "إعادة ضبط",
+    "DÉMARRER LE BENCHMARK": "بدء القياس",
+    "ANNULER": "إلغاء",
+    "DÉMARRER LE SERVEUR": "بدء الخادم",
+    "ARRÊTER LE SERVEUR": "إيقاف الخادم",
+    "MODE PERFORMANCE": "وضع الأداء",
+    "VÉRIFIER LES MISES À JOUR": "التحقق من التحديثات",
+    # Réglages (À propos)
+    "APPARENCE": "المظهر",
+    "Or / Clair": "ذهبي / فاتح",
+    "Or / Sombre": "ذهبي / داكن",
+    "Bleu Nuit": "أزرق ليلي",
+    "Custom": "مخصص",
+    "TAILLE DU TEXTE": "حجم النص",
+    "MODE KIOSKE": "وضع العرض",
+    "MODE KIOSQUE : OFF  (clic = ON)": "وضع العرض : إيقاف (انقر للتشغيل)",
+    "MODE KIOSQUE : ON  (clic = OFF)": "وضع العرض : تشغيل (انقر للإيقاف)",
+    "RENDU": "العرض",
+    "FAIBLE ENCRE": "حبر أقل",
+    "FAIBLE ENCRE : ON  (clic = OFF)": "حبر أقل : تشغيل (انقر للإيقاف)",
+    "FAIBLE ENCRE : OFF  (clic = ON)": "حبر أقل : إيقاف (انقر للتشغيل)",
+    "CONTRASTE ÉLEVÉ": "تباين عالٍ",
+    "CONTRASTE ÉLEVÉ : ON  (clic = OFF)": "تباين عالٍ : تشغيل (انقر للإيقاف)",
+    "CONTRASTE ÉLEVÉ : OFF  (clic = ON)": "تباين عالٍ : إيقاف (انقر للتشغيل)",
+    "LANGUE": "اللغة",
+    "PRÉFÉRENCES": "التفضيلات",
+    "EXPORTER LES RÉGLAGES": "تصدير الإعدادات",
+    "IMPORTER LES RÉGLAGES": "استيراد الإعدادات",
+    "ENGAGEMENTS": "الالتزامات",
+    # Statistiques / camembert / calendrier / USB
+    "CUMUL QUOTIDIEN": "التراكم اليومي",
+    "RÉPARTITION PAR CATÉGORIE": "التوزيع حسب الفئة",
+    "RÉPARTITION PAR JOUR": "التوزيع حسب اليوم",
+    "OCTETS LIBÉRÉS PAR CATÉGORIE": "البايتات المحررة حسب الفئة",
+    "Aucun nettoyage pour le moment": "لا توجد عمليات تنظيف حتى الآن",
+    "Aucun nettoyage sur les 30 derniers jours": "لا توجد عمليات تنظيف خلال 30 يوماً",
+    "CALENDRIER DU JOURNAL": "تقويم السجل",
+    "MOIS COURANT": "الشهر الحالي",
+    "MOIS PRÉCÉDENT": "الشهر السابق",
+    "MOIS SUIVANT": "الشهر التالي",
+    "Aucune activité ce jour": "لا يوجد نشاط في هذا اليوم",
+    "LECTEURS AMOVIBLES (USB)": "الأقراص القابلة للإزالة (USB)",
+    "DÉTECTER USB": "كشف USB",
+    "SCANNER USB (LECTURE SEULE)": "فحص USB (للقراءة فقط)",
+    "CORBEILLE USB": "سلة USB",
+    "ENREGISTRER WHITELIST": "حفظ القائمة البيضاء",
+    "ARRÊTER LE SCAN USB": "إيقاف فحص USB",
+    "→ CORBEILLE (TOUS)": "→ سلة المحذوفات (الكل)",
+    "Coche au moins une tâche.": "اختر مهمة واحدة على الأقل.",
+    "GÉNÉRER RAPPORT HTML LOCAL": "إنشاء تقرير HTML محلي",
+    "Aucun lecteur amovible détecté": "لم يتم العثور على قرص قابل للإزالة",
+    # Dialogues / infobulles
+    "Sélection": "التحديد",
+    "Résultat": "النتيجة",
+    "Scan": "فحص",
+    "Occupé": "مشغول",
+    "Affichage": "العرض",
+    "Corbeille": "سلة المحذوفات",
+    "Nettoyage ou analyse en cours : attends la fin de l'opération.":
+        "التنظيف أو التحليل جارٍ : انتظر نهاية العملية.",
+    "Sélectionne un élément dans la liste.": "اختر عنصراً من القائمة.",
+    "Opération réversible.": "عملية قابلة للتراجع.",
+    "Envoyer à la corbeille ?": "الإرسال إلى سلة المحذوفات؟",
+    "Aucun lecteur amovible détecté.": "لم يتم العثور على قرص قابل للإزالة.",
+    "Analyse en lecture seule : aucun fichier n'est modifié.":
+        "فحص للقراءة فقط : لا يتم تعديل أي ملف.",
+    "Jamais les disques fixes, System32 ni les outils de sécurité.":
+        "لا يتم لمس الأقراص الثابتة أو System32 أو أدوات الحماية.",
+    "Contraste renforcé : compatible avec tous les thèmes et le rendu plat.":
+        "تباين عالٍ : متوافق مع جميع الثيمات والعرض المسطّح.",
+    "Français par défaut. Le RTL natif n'est pas pris en charge par Tkinter.":
+        "الفرنسية هي الافتراضية. Tkinter لا يدعم الاتجاه من اليمين إلى اليسار بشكل كامل.",
+}
+
+_LISTENERS: list = []
+
+
+def current_language() -> str:
+    """Langue persistée, toujours ``fr`` ou ``ar``."""
+    return settings.get_language()
+
+
+def is_rtl() -> bool:
+    return current_language() == "ar"
+
+
+def tr(text) -> str:
+    """Traduit un texte français connu ; sinon retourne le texte tel quel."""
+    source = str(text)
+    if not is_rtl():
+        return source
+    return TRANSLATIONS.get(source, source)
+
+
+def anchor(french_fallback: str = "w") -> str:
+    """Ancrage des libellés : à droite en arabe, sinon comportement d'origine."""
+    return "e" if is_rtl() else french_fallback
+
+
+def justify(french_fallback: str = "left") -> str:
+    """Alignement des textes multilignes : droite en arabe."""
+    return "right" if is_rtl() else french_fallback
+
+
+def register_listener(callback) -> None:
+    """Appelé après un changement de langue (reconstruction différée)."""
+    if callback not in _LISTENERS:
+        _LISTENERS.append(callback)
+
+
+def set_language(lang: str) -> str:
+    """Persiste la langue puis notifie l'interface."""
+    value = settings.set_language(lang)
+    log(f"Langue de l'interface : {value}.")
+    for callback in list(_LISTENERS):
+        try:
+            callback(value)
+        except Exception as exc:
+            log(f"Notification de langue : {exc}", "WARNING")
+    return value
+
+
+def attach_tooltip(widget, text_fr: str) -> None:
+    """Infobulle simple et réversible, traduite au moment de l'affichage."""
+    holder = getattr(widget, "_tgc_tooltip_holder", None)
+    if holder is not None:
+        # Même widget, nouveau contenu (ex. case du calendrier) : on met à
+        # jour le texte sans empiler les bindings.
+        holder["text"] = text_fr
+        return
+    holder = {"text": text_fr, "window": None}
+    setattr(widget, "_tgc_tooltip_holder", holder)
+
+    def hide(_event=None) -> None:
+        window = holder.get("window")
+        if window is not None:
+            try:
+                window.destroy()  # type: ignore[attr-defined]
+            except Exception:
+                pass
+            holder["window"] = None
+
+    def show(_event=None) -> None:
+        if (
+            holder.get("window") is not None
+            or not str(holder.get("text", "")).strip()
+            or not widget.winfo_exists()
+        ):
+            return
+        try:
+            import tkinter as tk
+
+            window = tk.Toplevel(widget.winfo_toplevel())
+            window.wm_overrideredirect(True)
+            window.attributes("-topmost", True)
+            text = tr(holder["text"])
+            label = tk.Label(
+                window, text=text, justify=justify(),
+                background="#FFFFFF" if not settings.get_high_contrast() else "#000000",
+                foreground="#000000" if not settings.get_high_contrast() else "#FFFFFF",
+                font=("Segoe UI", 9), padx=6, pady=3,
+            )
+            label.pack()
+            window.update_idletasks()
+            x = widget.winfo_rootx() + 12
+            y = widget.winfo_rooty() + widget.winfo_height() + 4
+            window.wm_geometry(f"+{x}+{y}")
+            holder["window"] = window
+        except Exception:
+            hide()
+
+    widget.bind("<Enter>", show, add="+")
+    widget.bind("<Leave>", hide, add="+")
