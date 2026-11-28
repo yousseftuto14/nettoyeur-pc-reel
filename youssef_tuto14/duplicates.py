@@ -9,8 +9,11 @@ from __future__ import annotations
 
 import hashlib
 import os
+import re
 import threading
+import unicodedata
 from collections import defaultdict
+from difflib import SequenceMatcher
 from pathlib import Path
 
 from . import utils
@@ -20,6 +23,8 @@ from .utils import log
 # fichiers dont le hashage coûterait trop de ressources.
 MIN_FILE_SIZE = 4 * 1024                 # 4 Ko
 MAX_FILE_SIZE = 512 * 1024 * 1024        # 512 Mo
+DEFAULT_FUZZY_SCORE = 0.86               # seuil de similarité de nom
+MAX_FUZZY_FILES = 4000                   # borne haute du comparaison par paires
 PUBLIC_FOLDER_NAMES = (
     "Downloads", "Documents", "Desktop", "Pictures", "Movies", "Music",
 )
@@ -183,7 +188,9 @@ def scan_duplicates(
                     hashed[(size, digest)].append(str(path))
 
     groups = [
-        {"hash": digest, "size": size, "count": len(paths), "paths": paths}
+        {"mode": "hash", "hash": digest, "size": size,
+         "count": len(paths), "paths": paths,
+         "sizes": {path: size for path in paths}}
         for (size, digest), paths in hashed.items()
         if len(paths) > 1
     ]
@@ -195,5 +202,179 @@ def scan_duplicates(
     log(
         f"Scan doublons {state} : {scanned} fichiers, "
         f"{utils.format_size(total_bytes)} analysés, {len(groups)} groupes."
+    )
+    return groups[:limit]
+
+
+# ---------------------------------------------------------------------------
+# 5.4.0 — doublons flous par similarité de NOM (jamais à la place du hash)
+# ---------------------------------------------------------------------------
+_NON_ALNUM = re.compile(r"[^a-z0-9]+")
+
+
+def normalize_name(name: str) -> str:
+    """Nom normalisé : minuscules, sans accents, espaces ni ponctuation."""
+    text = unicodedata.normalize("NFKD", str(name or ""))
+    text = "".join(char for char in text if not unicodedata.combining(char))
+    return _NON_ALNUM.sub("", text.casefold())
+
+
+def name_similarity(first: str, second: str) -> float:
+    """Similarité 0..1 entre deux noms (difflib.SequenceMatcher)."""
+    left, right = normalize_name(first), normalize_name(second)
+    if not left or not right:
+        return 0.0
+    return float(SequenceMatcher(None, left, right).ratio())
+
+
+def _fuzzy_files(root: Path, cancel_event, progress) -> list[dict]:
+    """Collecte des fichiers publics sûrs, avec progression et annulation."""
+    found: list[dict] = []
+    for current, directories, files in os.walk(
+        root, topdown=True, followlinks=False, onerror=lambda _exc: None
+    ):
+        if _cancelled(cancel_event) or len(found) >= MAX_FUZZY_FILES:
+            break
+        base = Path(current)
+        directories[:] = [
+            name for name in directories
+            if name not in _SKIP_DIR_NAMES
+            and not name.startswith(".")
+            and not (base / name).is_symlink()
+            and utils.is_path_safe(base / name)
+        ]
+        for name in files:
+            if _cancelled(cancel_event) or len(found) >= MAX_FUZZY_FILES:
+                break
+            if name.startswith("."):
+                continue
+            full = base / name
+            if full.is_symlink() or not utils.is_path_safe(full):
+                continue
+            try:
+                size = full.stat().st_size
+            except OSError:
+                continue
+            if size < MIN_FILE_SIZE or size > MAX_FILE_SIZE:
+                continue
+            found.append(
+                {
+                    "path": str(full),
+                    "name": name,
+                    "normalized": normalize_name(name),
+                    "size": int(size),
+                }
+            )
+            if progress and len(found) % 100 == 0:
+                progress(len(found), MAX_FUZZY_FILES, "Collecte des fichiers publics")
+    return found
+
+
+def scan_fuzzy_duplicates(
+    min_score: float = DEFAULT_FUZZY_SCORE,
+    max_groups: int = 40,
+    cancel_event: threading.Event | None = None,
+    progress=None,
+) -> list[dict]:
+    """Groupes de fichiers dont le NOM est proche (lecture seule, annulable).
+
+    ``progress(done, total, message)`` est appelé depuis le thread de scan ;
+    l'interface doit le répercuter via ``after``. Aucun fichier n'est modifié.
+    """
+    try:
+        threshold = max(0.50, min(0.99, float(min_score)))
+    except (TypeError, ValueError):
+        threshold = DEFAULT_FUZZY_SCORE
+    limit = max(1, int(max_groups))
+    files: list[dict] = []
+    for root in public_roots():
+        files.extend(_fuzzy_files(root, cancel_event, progress))
+        if _cancelled(cancel_event):
+            break
+    files.sort(key=lambda item: item["path"])
+    files = files[:MAX_FUZZY_FILES]
+    if len(files) < 2:
+        log("Scan doublons flous terminé : moins de deux fichiers candidats.")
+        return []
+
+    # Union-find : chaque paire suffisamment proche fusionne ses groupes.
+    parent = list(range(len(files)))
+    edges: list[tuple[int, int, float]] = []
+
+    def find(index: int) -> int:
+        while parent[index] != index:
+            parent[index] = parent[parent[index]]
+            index = parent[index]
+        return index
+
+    by_extension: dict[str, list[int]] = defaultdict(list)
+    for index, item in enumerate(files):
+        by_extension[Path(item["name"]).suffix.lower()].append(index)
+
+    compared = 0
+    total = sum(len(group) * (len(group) - 1) // 2 for group in by_extension.values())
+    for indices in by_extension.values():
+        for offset, left_index in enumerate(indices):
+            if _cancelled(cancel_event):
+                break
+            left = files[left_index]
+            normalized_left = left["normalized"]
+            for right_index in indices[offset + 1:]:
+                right = files[right_index]
+                normalized_right = right["normalized"]
+                # Garde de coût : une similarité > 0.86 implique des longueurs
+                # proches ; on évite les comparaisons inutiles.
+                if abs(len(normalized_left) - len(normalized_right)) > max(2, len(normalized_left) // 5):
+                    continue
+                score = SequenceMatcher(None, normalized_left, normalized_right).ratio()
+                compared += 1
+                if score >= threshold:
+                    edges.append((left_index, right_index, score))
+                    first_root, second_root = find(left_index), find(right_index)
+                    if first_root != second_root:
+                        parent[second_root] = first_root
+            if progress and compared % 500 == 0:
+                progress(min(compared, total) or compared, total or 1, "Comparaison des noms")
+
+    clusters: dict[int, list[int]] = defaultdict(list)
+    for index in range(len(files)):
+        clusters[find(index)].append(index)
+
+    groups: list[dict] = []
+    for members in clusters.values():
+        if len(members) < 2:
+            continue
+        paths = sorted(files[index]["path"] for index in members)
+        sizes = {files[index]["path"]: files[index]["size"] for index in members}
+        scores = [
+            score for left, right, score in edges
+            if find(left) == find(members[0]) and find(right) == find(members[0])
+        ]
+        # Score conservatif : le plus faible lien du groupe, jamais une valeur
+        # inventée. Les groupes non connectés directement gardent le seuil.
+        score = round(min(scores), 4) if scores else round(threshold, 4)
+        group_size = max(sizes.values())
+        groups.append(
+            {
+                "mode": "fuzzy",
+                "score": score,
+                "hash": "",
+                "size": group_size,
+                "count": len(paths),
+                "paths": paths,
+                "sizes": sizes,
+            }
+        )
+        if len(groups) >= limit:
+            break
+
+    groups.sort(
+        key=lambda group: (group["score"], group["size"] * (group["count"] - 1)),
+        reverse=True,
+    )
+    state = "annulé" if _cancelled(cancel_event) else "terminé"
+    log(
+        f"Scan doublons flous {state} : {len(files)} fichiers, "
+        f"{compared} paires comparées, seuil {threshold:.2f}, {len(groups)} groupes."
     )
     return groups[:limit]

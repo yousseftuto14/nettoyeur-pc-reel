@@ -127,10 +127,19 @@ class StorageScanner:
         last_update = time.time()
 
         try:
-            for current, _directories, files in os.walk(root, onerror=lambda _e: None):
+            for current, directories, files in os.walk(root, onerror=lambda _e: None):
                 if self._cancel.is_set():
                     break
+                # Jamais de liens/jonctions ni de chemin interdit : le scan
+                # reste dans la racine choisie par l'utilisateur.
+                directories[:] = [
+                    name for name in directories
+                    if not (Path(current) / name).is_symlink()
+                    and utils.is_path_safe(Path(current) / name)
+                ]
                 for filename in files:
+                    if (Path(current) / filename).is_symlink():
+                        continue
                     if self._cancel.is_set():
                         break
                     full = Path(current) / filename
@@ -196,20 +205,23 @@ def send_to_recycle_bin(path: str | Path) -> tuple[bool, str]:
     target = Path(path)
     if not target.exists():
         return False, "Élément introuvable."
-    if not utils.is_path_safe(target):
+    if target.is_symlink() or not utils.is_path_safe(target):
         return False, "Emplacement système protégé — suppression refusée."
 
+    # Échappement PowerShell des guillemets simples : un nom de fichier
+    # contenant une apostrophe ne peut pas casser (ni détourner) la commande.
+    literal = str(target).replace("'", "''")
     if target.is_dir():
         command = (
             "Add-Type -AssemblyName Microsoft.VisualBasic; "
-            f"[Microsoft.VisualBasic.FileIO.FileSystem]::DeleteDirectory("
-            f"'{target}', 'OnlyErrorDialogs', 'SendToRecycleBin')"
+            "[Microsoft.VisualBasic.FileIO.FileSystem]::DeleteDirectory("
+            f"'{literal}', 'OnlyErrorDialogs', 'SendToRecycleBin')"
         )
     else:
         command = (
             "Add-Type -AssemblyName Microsoft.VisualBasic; "
-            f"[Microsoft.VisualBasic.FileIO.FileSystem]::DeleteFile("
-            f"'{target}', 'OnlyErrorDialogs', 'SendToRecycleBin')"
+            "[Microsoft.VisualBasic.FileIO.FileSystem]::DeleteFile("
+            f"'{literal}', 'OnlyErrorDialogs', 'SendToRecycleBin')"
         )
     ok, output = utils.run_command(["powershell", "-NoProfile", "-Command", command], timeout=25)
     if ok:

@@ -10,6 +10,7 @@ import tkinter as tk
 
 from . import clean_history, config, theme
 from .config import COLORS
+from .i18n import anchor as rtl_anchor, justify as rtl_justify, tr as rtl_tr
 from .utils import format_size
 
 # Polices des canvas : recalculées via theme.scaled_font() à chaque bascule
@@ -722,27 +723,29 @@ class NetworkCard(ctk.CTkFrame):
         header = ctk.CTkFrame(self, fg_color="transparent")
         header.grid(row=1, column=0, sticky="ew", padx=16)
         ctk.CTkLabel(
-            header, text="RÉSEAU / WI-FI", font=FONT_UI_BOLD,
-            text_color=COLORS["text_muted"], anchor="w",
-        ).pack(side="left")
+            header, text=rtl_tr("RÉSEAU / WI-FI"), font=FONT_UI_BOLD,
+            text_color=COLORS["text_muted"], anchor=rtl_anchor(),
+            justify=rtl_justify(),
+        ).pack(side="right" if rtl_anchor() == "e" else "left")
         self.ssid = ctk.CTkLabel(
-            header, text="—", font=FONT_TINY, text_color=COLORS["accent"]
+            header, text="—", font=FONT_TINY, text_color=COLORS["accent"],
+            anchor=rtl_anchor(),
         )
-        self.ssid.pack(side="right")
+        self.ssid.pack(side="left" if rtl_anchor() == "e" else "right")
 
         speeds = ctk.CTkFrame(self, fg_color="transparent")
         speeds.grid(row=2, column=0, sticky="ew", padx=16, pady=(8, 0))
         speeds.grid_columnconfigure((0, 1), weight=1)
         self.down = ctk.CTkLabel(
             speeds, text="↓ 0 o/s", font=FONT_MONO,
-            text_color=COLORS["green"], anchor="w",
+            text_color=COLORS["green"], anchor=rtl_anchor(),
         )
-        self.down.grid(row=0, column=0, sticky="w")
+        self.down.grid(row=0, column=0, sticky=rtl_anchor())
         self.up = ctk.CTkLabel(
             speeds, text="↑ 0 o/s", font=FONT_MONO,
-            text_color=COLORS["purple"], anchor="w",
+            text_color=COLORS["purple"], anchor=rtl_anchor(),
         )
-        self.up.grid(row=0, column=1, sticky="w")
+        self.up.grid(row=0, column=1, sticky=rtl_anchor())
 
         self.down_chart = MiniChart(self, color=COLORS["green"], height=42, max_value=2_000_000)
         self.down_chart.grid(row=3, column=0, sticky="ew", padx=16, pady=(8, 0))
@@ -750,7 +753,8 @@ class NetworkCard(ctk.CTkFrame):
         self.up_chart.grid(row=4, column=0, sticky="ew", padx=16, pady=(4, 8))
         self.info = ctk.CTkLabel(
             self, text="—", font=FONT_TINY,
-            text_color=COLORS["text_muted"], anchor="w",
+            text_color=COLORS["text_muted"], anchor=rtl_anchor(),
+            justify=rtl_justify(),
         )
         self.info.grid(row=5, column=0, sticky="ew", padx=16, pady=(0, 14))
 
@@ -789,8 +793,9 @@ class StatCard(ctk.CTkFrame):
             row=0, column=0, columnspan=2, sticky="ew", padx=14, pady=(0, 10)
         )
         ctk.CTkLabel(
-            self, text=title.upper(), font=FONT_UI_BOLD,
-            text_color=COLORS["text_muted"], anchor="w",
+            self, text=rtl_tr(title).upper(), font=FONT_UI_BOLD,
+            text_color=COLORS["text_muted"], anchor=rtl_anchor(),
+            justify=rtl_justify(),
         ).grid(row=1, column=0, columnspan=2, sticky="ew", padx=16)
 
         self.gauge = NeonGauge(self, color=color, size=132, suffix=suffix)
@@ -801,9 +806,10 @@ class StatCard(ctk.CTkFrame):
         side.grid_columnconfigure(0, weight=1)
         self.detail = ctk.CTkLabel(
             side, text=detail, font=FONT_TINY,
-            text_color=COLORS["text_muted"], anchor="w", justify="left", wraplength=180,
+            text_color=COLORS["text_muted"], anchor=rtl_anchor(),
+            justify=rtl_justify(), wraplength=180,
         )
-        self.detail.grid(row=0, column=0, sticky="nw")
+        self.detail.grid(row=0, column=0, sticky=f"n{rtl_anchor()}")
         self.chart = MiniChart(side, color=color, height=52)
         self.chart.grid(row=1, column=0, sticky="ew", pady=(8, 0))
 

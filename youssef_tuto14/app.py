@@ -14,6 +14,7 @@ import shutil
 import subprocess
 import sys
 import threading
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -27,9 +28,10 @@ import customtkinter as ctk
 
 from . import (
     benchmark, cleaner, clean_history, clean_profiles, config, desktop_widgets,
-    duplicates, file_filters, global_search, html_report, i18n, lan_sync, monitor,
-    notifications, preferences_io, processes, protection, settings, startup,
-    storage, theme, updater, usb_scan, utils, version_history,
+    duplicates, file_filters, folder_compare, global_search, html_report, i18n,
+    lan_sync, monitor, notifications, preferences_io, processes, protection,
+    session_timer, settings, startup, storage, theme, updater, usb_scan, utils,
+    version_history,
 )
 from .config import COLORS
 from . import modernui
@@ -482,29 +484,43 @@ def _dev_upload_asset(url: str, token: str, asset: Path, progress) -> dict:
 class TheGoldenCleanApp(ctk.CTk):
     def __init__(self) -> None:
         super().__init__()
+        # 5.4.0 — la fenêtre reste invisible jusqu'à ce que TOUTE l'interface
+        # et TOUS les réglages soient prêts : aucune bascule visuelle au
+        # démarrage, une seule apparition (deiconify) à la fin.
+        self.withdraw()
         config.ensure_app_dirs()
         log(f"Démarrage The Golden Clean v{VERSION}")
         version_history.record_current_version(VERSION)
 
-        # Palette persistée (Or / Clair, Or / Sombre, Bleu Nuit) appliquée
-        # avant tout widget. Les drapeaux de rendu doivent être posés avant
-        # apply_theme() : faible encre aplatit la palette choisie.
+        # Tous les réglages persistants sont lus AVANT la création des widgets.
         self.low_ink = settings.get_low_ink()
         modernui.set_low_ink(self.low_ink)
         desktop_widgets.set_low_ink(self.low_ink)
-        # 5.3.0 — contraste renforcé (palette dédiée par mode, cumulable).
         self.high_contrast = settings.get_high_contrast()
         modernui.set_high_contrast(self.high_contrast)
         desktop_widgets.set_high_contrast(self.high_contrast)
-        self.language = i18n.current_language()  # français par défaut
+        self.language = settings.get_language()  # français par défaut
+        self.performance_mode = settings.get_performance_mode()
+        modernui.set_performance_mode(self.performance_mode)
+        desktop_widgets.set_performance_mode(self.performance_mode)
+        self.font_scale = settings.get_font_scale()
+        self.custom_colors = settings.get_custom_colors()
+        self.kiosk_mode = settings.get_kiosk_mode()
+        self.preferences = settings.load()
+        self.dashboard_order = settings.get_dashboard_order()
+        self.session = session_timer.SessionTimer(on_trigger=self._on_session_end)
+        # Aucun listener n'est encore enregistré : ce apply_theme() initial ne
+        # peut donc pas provoquer de reconstruction après l'affichage.
         theme.apply_theme()
         try:
             ctk.set_default_color_theme("gold")  # contrôles CTk génériques
         except Exception:
             ctk.set_default_color_theme(config.COLOR_THEME)  # fallback standard
+
         self.title(f"{config.APP_NAME}  {VERSION}")
         self.geometry("1420x900")
         self.minsize(1120, 720)
+        self.resizable(True, True)  # redimensionnement normal conservé
         icon_path = _asset_path("assets/app_icon.ico")
         if icon_path.exists():
             try:
@@ -513,13 +529,16 @@ class TheGoldenCleanApp(ctk.CTk):
                 pass
         self.grid_columnconfigure(1, weight=1)
         self.grid_rowconfigure(0, weight=1)
+        # Gel des canvas/animations pendant les ~600 premières ms.
+        self._startup_settling = True
+        self._startup_ready = False
+        modernui.PAINT_PAUSED = True
 
         # État
         self.views: dict[str, ctk.CTkFrame] = {}
         self.nav_buttons: dict[str, ctk.CTkButton] = {}
         self.current_view = "monitoring"
         self.monitor_service = monitor.MonitorService()
-        self.preferences = settings.load()
         self.storage_scanner = storage.StorageScanner()
         self.usb_scanner = usb_scan.UsbScanner()
         self.usb_drives: list[dict] = []
@@ -542,13 +561,21 @@ class TheGoldenCleanApp(ctk.CTk):
         self.duplicate_groups: list[dict] = []
         self.duplicate_cancel: threading.Event | None = None
         self.duplicate_scanning = False
+        self.duplicate_mode = ctk.StringVar(value="hash")
+        self.duplicate_threshold = ctk.StringVar(value="0.86")
+        self._dup_progress_last = 0.0
+        self.compare_left_var = ctk.StringVar(value="")
+        self.compare_right_var = ctk.StringVar(value="")
         self.selected_duplicate: int | None = None
+        self.compare_cancel: threading.Event | None = None
+        self.compare_running = False
+        self.compare_result: dict | None = None
+        self.dashboard_cards: dict[str, ctk.CTkFrame] = {}
+        self.dashboard_selected: str | None = None
+        self._drag_card: str | None = None
         self._ui_ready = False  # évite une reconstruction pendant l'initialisation
         # Mode performance : rendu allégé seulement (jamais le nettoyage/monitoring).
-        self.performance_mode = settings.get_performance_mode()
         self.performance_var = ctk.BooleanVar(value=self.performance_mode)
-        modernui.set_performance_mode(self.performance_mode)
-        desktop_widgets.set_performance_mode(self.performance_mode)
         # Faible encre : simple bascule visuelle, jamais de désactivation du
         # nettoyage ni du monitoring. Variable conservée pour l'interface.
         self.low_ink_var = ctk.BooleanVar(value=self.low_ink)
@@ -562,12 +589,10 @@ class TheGoldenCleanApp(ctk.CTk):
         self._pending_theme_rebuild = False
         self.assistant_window: ctk.CTkToplevel | None = None
         self.guide_waiting_result = False
+        # 5.4.0 — dashboard modulable, doublons flous, comparateur, minuteur.
         # 5.3.0 — camembert, calendrier, scan USB, contraste élevé, arabe.
         # 5.2.0 — recherche globale, rapport HTML, benchmark, exports signés.
         # 5.1.0 — thème personnalisé, texte agrandi, filtres, kiosque, LAN.
-        self.font_scale = settings.get_font_scale()
-        self.custom_colors = settings.get_custom_colors()
-        self.kiosk_mode = settings.get_kiosk_mode()
         self.file_filter = file_filters.FileFilters()
         self.duplicate_filtered: list[dict] = []
         self.filter_include_var = ctk.StringVar(value="")
@@ -591,25 +616,39 @@ class TheGoldenCleanApp(ctk.CTk):
         self.benchmark_include_var = ctk.BooleanVar(value=True)
 
         _refresh_font_constants()  # applique l'échelle avant la création des polices
+        # Construction complète hors écran, puis une seule apparition.
         self._build_sidebar()
         self._build_content()
         self._apply_kiosk_state()
         self.show_view("monitoring")
         self.widget_manager = desktop_widgets.WidgetManager(self, self.monitor_service)
+        self.bind("<Configure>", self._on_root_configure)
+        self.bind("<Escape>", self._on_escape)
+        self.protocol("WM_DELETE_WINDOW", self._on_close)
+        self.update_idletasks()  # géométrie figée avant l'apparition
         theme.register_listener(self._on_theme_changed)
         i18n.register_listener(self._on_language_changed)
         self._ui_ready = True
+        self.deiconify()  # UNE SEULE fois, après la construction complète
+        self.after(620, self._finish_startup)
+
+    def _finish_startup(self) -> None:
+        """Libère canvas/animations/monitoring après la phase de stabilisation."""
+        if not self.winfo_exists():
+            return
+        self._startup_settling = False
+        self._startup_ready = True
+        modernui.PAINT_PAUSED = False
+        self._repaint_all(self)
         self.monitor_service.start()
         self.widget_manager.restore_all()
-        self.bind("<Configure>", self._on_root_configure)
-        self.after(400, self._poll)
-        self.after(400, self._animate)
+        self.after(80, self._poll)
+        self.after(80, self._animate)
         if settings.should_auto_clean():
-            self.after(5000, self._auto_clean_startup)
-        # Mise à jour entièrement automatique (aucun clic requis, UAC seulement).
-        self.after(2500, self._check_updates)
-        self.bind("<Escape>", self._on_escape)
-        self.protocol("WM_DELETE_WINDOW", self._on_close)
+            self.after(4800, self._auto_clean_startup)
+        # Mise à jour automatique (HTTPS + taille + SHA-256, UAC seulement).
+        self.after(2200, self._check_updates)
+        log("Interface stabilisée avant affichage (aucune reconstruction de thème).")
 
     def _auto_clean_startup(self) -> None:
         tasks = [task for task in cleaner.get_tasks() if not task.caution]
@@ -621,7 +660,13 @@ class TheGoldenCleanApp(ctk.CTk):
             self.freed_chart.refresh()
 
     def _on_root_configure(self, event=None) -> None:
-        """Suspend les canvas pendant le resize : aucun saccadé visible."""
+        """Suspend les canvas pendant le resize : aucun saccadé visible.
+
+        Pendant les ~600 premières ms, la géométrie est figée : aucun
+        décalage de widgets n'est traité ni repeint avant l'apparition.
+        """
+        if getattr(self, "_startup_settling", False):
+            return
         if event is not None and event.widget is not self:
             return
         modernui.PAINT_PAUSED = True
@@ -665,6 +710,8 @@ class TheGoldenCleanApp(ctk.CTk):
         self.usb_scanner.cancel()
         if self.duplicate_cancel is not None:
             self.duplicate_cancel.set()
+        if self.compare_cancel is not None:
+            self.compare_cancel.set()
         if self.lan_server is not None:
             self.lan_server.stop()
             self.lan_server = None
@@ -850,10 +897,16 @@ class TheGoldenCleanApp(ctk.CTk):
         bottom = ctk.CTkFrame(sidebar, fg_color=COLORS["panel"], corner_radius=14)
         bottom.pack(fill="x", padx=12, pady=(0, 16), side="bottom")
         self.clock = ctk.CTkLabel(
-            bottom, text="--:--:--", font=FONT_LOGO,
-            text_color=COLORS["accent"],
+            bottom, text="--:--:--", font=FONT_LOGO, width=110,
+            text_color=COLORS["accent"], anchor=rtl_anchor(),
         )
-        self.clock.pack(anchor="w", padx=14, pady=(12, 0))
+        self.clock.pack(anchor=rtl_anchor(), padx=14, pady=(12, 0))
+        self.session_timer_label = ctk.CTkLabel(
+            bottom, text="SESSION —", font=FONT_SMALL, width=150,
+            text_color=COLORS["info"], anchor=rtl_anchor(), justify=rtl_justify(),
+        )
+        self.session_timer_label.pack(fill="x", anchor=rtl_anchor(), padx=14, pady=(2, 0))
+        self._refresh_session_timer_ui()
         self.admin_status = ctk.CTkLabel(
             bottom, text="", font=FONT_SMALL,
             text_color=COLORS["text_muted"], anchor="w",
@@ -1026,7 +1079,7 @@ class TheGoldenCleanApp(ctk.CTk):
                 self.after_cancel(self.search_timer)
             except Exception:
                 pass
-        self.search_timer = self.after(200, self._run_global_search)
+        self.search_timer = self.after(self._search_debounce_ms(), self._run_global_search)
 
     def _run_global_search(self) -> None:
         self.search_timer = None
@@ -1155,18 +1208,50 @@ class TheGoldenCleanApp(ctk.CTk):
         scroll.grid_columnconfigure((0, 1, 2, 3), weight=1)
 
         ctk.CTkLabel(
-            scroll, text="TÉLÉMÉTRIE SYSTÈME  /  FLUX CONTINU",
-            font=FONT_SMALL, text_color=COLORS["text_muted"], anchor="w",
-        ).grid(row=0, column=0, columnspan=4, sticky="w", pady=(0, 12))
+            scroll, text=tr("TÉLÉMÉTRIE SYSTÈME  /  FLUX CONTINU"),
+            font=FONT_SMALL, text_color=COLORS["text_muted"], anchor=rtl_anchor(),
+        ).grid(row=0, column=0, columnspan=2, sticky="w", pady=(0, 12))
 
-        self.cpu_card = StatCard(scroll, "PROCESSEUR", COLORS["accent"])
-        self.ram_card = StatCard(scroll, "MÉMOIRE VIVE", COLORS["green"])
-        self.gpu_card = StatCard(scroll, "GRAPHIQUES", COLORS["purple"])
-        self.net_card = NetworkCard(scroll)
-        for index, card in enumerate(
-            (self.cpu_card, self.ram_card, self.gpu_card, self.net_card)
+        # 5.4.0 — ordre des cartes modulable : glisser-déposer, flèches du
+        # clavier et boutons Monter/Descendre. Aucune carte n'est supprimée.
+        toolbar = ctk.CTkFrame(scroll, fg_color="transparent")
+        toolbar.grid(row=0, column=2, columnspan=2, sticky="e", pady=(0, 12))
+        self.dashboard_selection_label = ctk.CTkLabel(
+            toolbar, text="", font=FONT_SMALL, text_color=COLORS["text_muted"],
+            anchor=rtl_anchor(), justify=rtl_justify(), width=150,
+        )
+        self.dashboard_selection_label.pack(side="left", padx=(0, 8))
+        for text, command in (
+            (tr("▲ MONTER"), lambda: self._move_dashboard_card(self.dashboard_selected, -1)),
+            (tr("▼ DESCENDRE"), lambda: self._move_dashboard_card(self.dashboard_selected, 1)),
+            (tr("RÉINITIALISER L'ORDRE"), self._reset_dashboard_order),
         ):
-            card.grid(row=1, column=index, sticky="nsew", padx=(0 if index == 0 else 10, 0))
+            ctk.CTkButton(
+                toolbar, text=text, height=28, font=FONT_SMALL,
+                anchor=rtl_anchor(), fg_color=COLORS["panel_light"],
+                hover_color=COLORS["border"], border_width=1,
+                border_color=COLORS["border"], text_color=COLORS["text"],
+                command=command,
+            ).pack(side="left", padx=(0, 6))
+
+        self.dashboard_container = ctk.CTkFrame(scroll, fg_color="transparent")
+        self.dashboard_container.grid(row=1, column=0, columnspan=4, sticky="nsew")
+        for column in range(4):
+            self.dashboard_container.grid_columnconfigure(column, weight=1)
+
+        self.cpu_card = StatCard(self.dashboard_container, tr("PROCESSEUR"), COLORS["accent"])
+        self.ram_card = StatCard(self.dashboard_container, tr("MÉMOIRE VIVE"), COLORS["green"])
+        self.gpu_card = StatCard(self.dashboard_container, tr("GRAPHIQUES"), COLORS["purple"])
+        self.net_card = NetworkCard(self.dashboard_container)
+        self.dashboard_cards = {
+            "cpu": self.cpu_card, "ram": self.ram_card,
+            "gpu": self.gpu_card, "net": self.net_card,
+        }
+        attach_tooltip(
+            self.cpu_card,
+            tr("ORDRE DES CARTES — GLISSER-DÉPOSER OU FLÈCHES"),
+        )
+        self._render_dashboard_order()
 
         top_frame = ctk.CTkFrame(
             scroll, fg_color=COLORS["panel"], corner_radius=14,
@@ -1242,6 +1327,121 @@ class TheGoldenCleanApp(ctk.CTk):
             justify="left", anchor="w",
         ).pack(fill="x", padx=16, pady=(14, 16))
 
+    # ------------------------------------------------------------------
+    # 5.4.0 — tableau de bord modulable (drag & drop + clavier)
+    # ------------------------------------------------------------------
+    def _render_dashboard_order(self) -> None:
+        """Replace les quatre cartes dans l'ordre persistant, sans en perdre."""
+        container = getattr(self, "dashboard_container", None)
+        if not self._alive(container):
+            return
+        self.dashboard_order = settings.get_dashboard_order()
+        for index, card_id in enumerate(self.dashboard_order):
+            card = self.dashboard_cards.get(card_id)
+            if card is None or not self._alive(card):
+                continue
+            card.grid(
+                row=0, column=index, sticky="nsew",
+                padx=(0 if index == 0 else 10, 0),
+            )
+            self._dashboard_bind_tree(card, card_id)
+        if self.dashboard_selected not in self.dashboard_order:
+            self.dashboard_selected = self.dashboard_order[0] if self.dashboard_order else None
+        self._refresh_dashboard_selection_ui()
+
+    def _dashboard_bind_tree(self, widget, card_id: str) -> None:
+        """Attache glisser-déposer et flèches à la carte et à ses enfants."""
+        if getattr(widget, "_tgc_dash_bound", False):
+            return
+        widget._tgc_dash_bound = True
+        widget.bind(
+            "<ButtonPress-1>",
+            lambda event=None, key=card_id: self._dashboard_press(key, event), add="+",
+        )
+        widget.bind(
+            "<B1-Motion>", lambda event=None: self._dashboard_motion(event), add="+",
+        )
+        widget.bind(
+            "<ButtonRelease-1>", lambda _event=None: self._dashboard_release(), add="+",
+        )
+        widget.bind(
+            "<Up>", lambda _event=None, key=card_id: self._move_dashboard_card(key, -1), add="+",
+        )
+        widget.bind(
+            "<Left>", lambda _event=None, key=card_id: self._move_dashboard_card(key, -1), add="+",
+        )
+        widget.bind(
+            "<Down>", lambda _event=None, key=card_id: self._move_dashboard_card(key, 1), add="+",
+        )
+        widget.bind(
+            "<Right>", lambda _event=None, key=card_id: self._move_dashboard_card(key, 1), add="+",
+        )
+        try:
+            for child in widget.winfo_children():
+                self._dashboard_bind_tree(child, card_id)
+        except Exception:
+            pass
+
+    def _dashboard_press(self, card_id: str, _event=None) -> None:
+        self.dashboard_selected = card_id
+        self._drag_card = card_id
+        self._refresh_dashboard_selection_ui()
+
+    def _dashboard_motion(self, event=None) -> None:
+        card_id = getattr(self, "_drag_card", None)
+        container = getattr(self, "dashboard_container", None)
+        if not card_id or not self._alive(container):
+            return
+        try:
+            width = max(1, container.winfo_width())
+            offset = int(event.x_root - container.winfo_rootx())
+            column = max(0, min(3, offset * 4 // width))
+        except Exception:
+            return
+        order = list(self.dashboard_order)
+        try:
+            current = order.index(card_id)
+        except ValueError:
+            return
+        if column == current:
+            return
+        order.pop(current)
+        order.insert(column, card_id)
+        self.dashboard_order = settings.set_dashboard_order(order)
+        self._render_dashboard_order()
+        log(f"Tableau de bord : « {card_id} » déplacé en position {column + 1}.")
+
+    def _dashboard_release(self) -> None:
+        self._drag_card = None
+
+    def _move_dashboard_card(self, card_id: str | None, delta: int) -> None:
+        if not card_id:
+            messagebox.showinfo(
+                tr("Affichage"), tr("Sélectionne une carte dans le tableau de bord."),
+                parent=self,
+            )
+            return
+        before = list(self.dashboard_order)
+        self.dashboard_order = settings.move_dashboard_card(card_id, delta)
+        self.dashboard_selected = card_id
+        self._render_dashboard_order()
+        if before != self.dashboard_order:
+            log(f"Tableau de bord : « {card_id} » déplacé au clavier ({delta:+d}).")
+
+    def _reset_dashboard_order(self) -> None:
+        self.dashboard_order = settings.reset_dashboard_order()
+        self.dashboard_selected = self.dashboard_order[0] if self.dashboard_order else None
+        self._render_dashboard_order()
+        log("Tableau de bord : ordre d'origine restauré.")
+
+    def _refresh_dashboard_selection_ui(self) -> None:
+        label = getattr(self, "dashboard_selection_label", None)
+        if not self._alive(label):
+            return
+        names = {"cpu": "PROCESSEUR", "ram": "MÉMOIRE", "gpu": "GPU", "net": "RÉSEAU"}
+        selected = names.get(self.dashboard_selected, "—")
+        label.configure(text=f"{tr(selected)}  ·  {tr('ORDRE DES CARTES — GLISSER-DÉPOSER OU FLÈCHES')}")
+
     @staticmethod
     def _alive(widget) -> bool:
         """Un widget peut être détruit par une reconstruction de thème."""
@@ -1300,9 +1500,6 @@ class TheGoldenCleanApp(ctk.CTk):
         """
         enabled = not self.low_ink
         if not self._guard_visual_change():
-            self.low_ink_var.set(self.low_ink)
-            self._refresh_low_ink_ui()
-            return
             self.low_ink_var.set(self.low_ink)
             self._refresh_low_ink_ui()
             return
@@ -1520,6 +1717,94 @@ class TheGoldenCleanApp(ctk.CTk):
     def _on_escape(self, _event=None) -> None:
         if self.kiosk_mode:
             self._exit_kiosk()
+
+    # ------------------------------------------------------------------
+    # 5.4.0 — minuteur de session (notification locale, zéro action auto)
+    # ------------------------------------------------------------------
+    def _refresh_session_timer_ui(self) -> None:
+        label = getattr(self, "session_timer_label", None)
+        if not self._alive(label):
+            return
+        label.configure(text=self.session.label(), anchor=rtl_anchor())
+
+    def _on_session_end(self, config: dict) -> None:
+        """Appelé une fois à la fin : notification déjà envoyée, aucun auto."""
+        self._refresh_session_timer_ui()
+        if not config.get("reminder"):
+            return
+        minutes = config["effective_minutes"]
+        if messagebox.askyesno(
+            tr("Minuteur de session terminé."),
+            tr("Aucune action automatique — que veux-tu faire ?") +
+            f"\n\n{minutes} min se sont écoulées.\n\n" +
+            tr("NETTOYER MAINTENANT") + " / " + tr("PLUS TARD"),
+            parent=self,
+        ):
+            log("Minuteur de session : l'utilisateur choisit « nettoyer maintenant ».")
+            self.show_view("cleaning")
+        else:
+            log("Minuteur de session : rappel reporté par l'utilisateur.")
+
+    def _toggle_session_timer(self) -> None:
+        enabled = bool(getattr(self, "session_enabled_var", ctk.BooleanVar(value=False)).get())
+        self.session.config = settings.set_session_timer(enabled=enabled)
+        self.session.reload()
+        self._refresh_session_timer_ui()
+        self._refresh_session_ui()
+        log(f"Minuteur de session : {'activé' if enabled else 'désactivé'} (aucune action auto).")
+
+    def _set_session_minutes(self, choice) -> None:
+        raw = str(choice or "").strip()
+        if raw == tr("PERSONNALISÉ"):
+            minutes = 0
+        else:
+            try:
+                minutes = int(raw)
+            except ValueError:
+                minutes = 60
+        self.session.config = settings.set_session_timer(minutes=minutes)
+        self.session.reload()
+        self._refresh_session_timer_ui()
+        self._refresh_session_ui()
+
+    def _set_session_custom(self) -> None:
+        try:
+            custom = int(float(str(self.session_custom_var.get()).strip()))
+        except ValueError:
+            custom = 45
+        self.session.config = settings.set_session_timer(minutes=0, custom=custom)
+        self.session.reload()
+        self._refresh_session_timer_ui()
+        self._refresh_session_ui()
+
+    def _toggle_session_reminder(self) -> None:
+        reminder = bool(self.session_reminder_var.get())
+        self.session.config = settings.set_session_timer(reminder=reminder)
+        self.session.reload()
+        self._refresh_session_ui()
+
+    def _rearm_session(self) -> None:
+        self.session.reload()
+        self._refresh_session_timer_ui()
+        log("Minuteur de session : réarmé manuellement.")
+
+    def _refresh_session_ui(self) -> None:
+        config = self.session.config
+        variable = getattr(self, "session_enabled_var", None)
+        if variable is not None:
+            variable.set(bool(config["enabled"]))
+        reminder = getattr(self, "session_reminder_var", None)
+        if reminder is not None:
+            reminder.set(bool(config["reminder"]))
+        combo = getattr(self, "session_minutes_combo", None)
+        if self._alive(combo):
+            value = tr("PERSONNALISÉ") if config["minutes"] == 0 else str(config["minutes"])
+            combo.set(value)
+        entry = getattr(self, "session_custom_entry", None)
+        if self._alive(entry):
+            entry.delete(0, "end")
+            entry.insert(0, str(config["custom"]))
+        self._refresh_session_timer_ui()
 
     # ------------------------------------------------------------------
     # Filtres de fichiers (appliqués aux résultats réels des scans)
@@ -1832,11 +2117,22 @@ class TheGoldenCleanApp(ctk.CTk):
         self.low_ink_var.set(self.low_ink)
         self.performance_mode = settings.get_performance_mode()
         self.performance_var.set(self.performance_mode)
+        self.high_contrast = settings.get_high_contrast()
+        self.font_scale = settings.get_font_scale()
+        self.custom_colors = settings.get_custom_colors()
+        self.kiosk_mode = settings.get_kiosk_mode()
+        self.language = settings.get_language()
+        self.dashboard_order = settings.get_dashboard_order()
+        self.session.config = settings.get_session_timer()
+        self.session.reload()
         modernui.set_low_ink(self.low_ink)
         modernui.set_performance_mode(self.performance_mode)
+        modernui.set_high_contrast(self.high_contrast)
         desktop_widgets.set_low_ink(self.low_ink)
         desktop_widgets.set_performance_mode(self.performance_mode)
+        desktop_widgets.set_high_contrast(self.high_contrast)
         theme.apply_theme()  # reconstruction différée avec les mêmes gardes
+        i18n.set_language(self.language)  # reconstruit aussi les libellés traduits
         messagebox.showinfo(
             "Import préférences",
             f"Import réussi : {', '.join(result['files'])}.\n"
@@ -2013,6 +2309,11 @@ class TheGoldenCleanApp(ctk.CTk):
     def _poll(self) -> None:
         """Lit le snapshot du thread de monitoring (jamais de calcul lourd ici)."""
         try:
+            self.session.tick()
+            self._refresh_session_timer_ui()
+        except Exception as exc:
+            log(f"Minuteur de session : {exc}", "WARNING")
+        try:
             data = self.monitor_service.snapshot()
             ram_total_mb = max(1, data["ram_total"] / (1024 * 1024))
 
@@ -2114,7 +2415,7 @@ class TheGoldenCleanApp(ctk.CTk):
                 self.process_search.trace_remove("write", previous_trace)
             except Exception:
                 pass
-        self._search_trace = self.process_search.trace_add("write", self._on_search_change)
+        self._search_trace = self.process_search.trace_add("write", self._on_process_search_change)
 
         actions = ctk.CTkFrame(parent, fg_color="transparent")
         actions.grid(row=1, column=0, sticky="ew", pady=(0, 8))
@@ -2153,7 +2454,7 @@ class TheGoldenCleanApp(ctk.CTk):
         )
         self.process_status.grid(row=3, column=0, sticky="w", pady=(6, 0))
 
-    def _on_search_change(self, *_args) -> None:
+    def _on_process_search_change(self, *_args) -> None:
         """Debounce : on ne recalcule la liste qu'après une pause de frappe."""
         if getattr(self, "_search_timer", None):
             try:
@@ -3967,20 +4268,48 @@ class TheGoldenCleanApp(ctk.CTk):
         dup_card.grid_columnconfigure(0, weight=1)
         ctk.CTkLabel(
             dup_card, text="DOUBLONS — DOSSIERS PUBLICS", font=FONT_H2,
-            text_color=COLORS["text"],
+            text_color=COLORS["text"], anchor=rtl_anchor(), justify=rtl_justify(),
         ).grid(row=0, column=0, sticky="w", padx=20, pady=(16, 4))
         ctk.CTkLabel(
             dup_card,
             text=(
-                "Taille puis SHA-256 · fichiers de 4 Ko à 512 Mo · téléchargements, documents, "
-                "bureau, images, films et musique uniquement. Aucun fichier système analysé."
+                "Deux modes coexistent : hash SHA-256 (contenu identique) et nom proche "
+                "(similarité). Fichiers de 4 Ko à 512 Mo dans les dossiers publics uniquement. "
+                "Aucune case n'est cochée automatiquement."
             ),
             font=FONT_SMALL, text_color=COLORS["text_muted"],
-            justify="left", anchor="w",
+            justify=rtl_justify(), anchor=rtl_anchor(),
         ).grid(row=1, column=0, sticky="w", padx=20, pady=(0, 10))
 
+        mode_row = ctk.CTkFrame(dup_card, fg_color="transparent")
+        mode_row.grid(row=2, column=0, sticky="ew", padx=20, pady=(0, 8))
+        ctk.CTkLabel(
+            mode_row, text=tr("MODE DOUBLONS"), font=FONT_SMALL,
+            text_color=COLORS["text_muted"], anchor=rtl_anchor(),
+        ).pack(side="left", padx=(0, 8))
+        for label, value in ((tr("HASH SHA-256"), "hash"), (tr("NOM PROCHE (FLOU)"), "fuzzy")):
+            ctk.CTkRadioButton(
+                mode_row, text=label, variable=self.duplicate_mode, value=value,
+                font=FONT_SMALL, fg_color=COLORS["accent"],
+                hover_color=tint(COLORS["accent"], 0.7),
+            ).pack(side="left", padx=(0, 8))
+        ctk.CTkLabel(
+            mode_row, text=tr("SEUIL DE SIMILARITÉ"), font=FONT_SMALL,
+            text_color=COLORS["text_muted"], anchor=rtl_anchor(),
+        ).pack(side="left", padx=(12, 6))
+        ctk.CTkOptionMenu(
+            mode_row, values=("0.80", "0.86", "0.90", "0.95"),
+            variable=self.duplicate_threshold, width=80, height=28, font=FONT_SMALL,
+        ).pack(side="left")
+
         dup_actions = ctk.CTkFrame(dup_card, fg_color="transparent")
-        dup_actions.grid(row=2, column=0, sticky="ew", padx=20, pady=(0, 8))
+        dup_actions.grid(row=3, column=0, sticky="ew", padx=20, pady=(0, 8))
+        self.duplicate_start_button = ctk.CTkButton(
+            dup_actions, text=tr("ANALYSER LES DOUBLONS"), font=FONT_SMALL, height=30,
+            fg_color=COLORS["accent"], hover_color=COLORS["accent_hover"],
+            text_color=COLORS["bg"], anchor=rtl_anchor(), command=self._scan_duplicates,
+        )
+        self.duplicate_start_button.pack(side="left", padx=(0, 8))
         self.duplicate_stop_button = ctk.CTkButton(
             dup_actions, text="ARRÊTER LE SCAN", font=FONT_SMALL, height=30,
             fg_color=COLORS["panel_light"], border_width=1,
@@ -3989,36 +4318,150 @@ class TheGoldenCleanApp(ctk.CTk):
         )
         self.duplicate_stop_button.pack(side="left", padx=(0, 8))
         self.duplicate_recycle_button = ctk.CTkButton(
-            dup_actions, text="→ CORBEILLE (DOUBLONS)", font=FONT_SMALL, height=30,
+            dup_actions, text="→ CORBEILLE (SÉLECTION)", font=FONT_SMALL, height=30,
             fg_color=tint(COLORS["danger"], 0.18), border_width=1,
             border_color=tint(COLORS["danger"], 0.45), text_color=COLORS["danger"],
-            command=self._recycle_duplicates,
+            anchor=rtl_anchor(), command=self._recycle_duplicates,
         )
         self.duplicate_recycle_button.pack(side="left")
 
-        self.duplicate_status = ctk.CTkLabel(
-            dup_card, text="Prêt. Sélectionne un groupe pour ne garder qu'une copie.",
-            font=FONT_SMALL, text_color=COLORS["text_muted"], anchor="w",
+        self.duplicate_progress = ctk.CTkProgressBar(
+            dup_card, height=8, progress_color=COLORS["accent"], fg_color=COLORS["border"],
         )
-        self.duplicate_status.grid(row=3, column=0, sticky="ew", padx=20, pady=(0, 8))
+        self.duplicate_progress.set(0)
+        self.duplicate_progress.grid(row=4, column=0, sticky="ew", padx=20, pady=(0, 6))
+        self.duplicate_status = ctk.CTkLabel(
+            dup_card,
+            text=tr("Aucune case n'est cochée automatiquement — choisis les fichiers à envoyer à la corbeille."),
+            font=FONT_SMALL, text_color=COLORS["text_muted"],
+            anchor=rtl_anchor(), justify=rtl_justify(),
+        )
+        self.duplicate_status.grid(row=5, column=0, sticky="ew", padx=20, pady=(0, 8))
 
         self.duplicate_list = ModernList(
             dup_card,
             columns=[
+                {"key": "score", "label": "MODE / SCORE", "width": 110, "font": FONT_SMALL},
                 {"key": "hash", "label": "SHA-256", "width": 138, "font": FONT_SMALL},
                 {"key": "size", "label": "TAILLE", "width": 90, "font": FONT_SMALL},
                 {"key": "count", "label": "COPIES", "width": 66, "font": FONT_SMALL},
-                {"key": "path", "label": "CHEMIN (1 FICHIER CONSERVÉ)", "font": FONT_SMALL},
+                {"key": "path", "label": "CHEMIN (PREMIER FICHIER)", "font": FONT_SMALL},
             ],
             row_height=30, height=210,
             on_select=self._on_duplicate_select,
         )
-        self.duplicate_list.grid(row=4, column=0, sticky="ew", padx=10, pady=(0, 4))
+        self.duplicate_list.grid(row=6, column=0, sticky="ew", padx=10, pady=(0, 4))
         self.duplicate_count_label = ctk.CTkLabel(
             dup_card, text="", font=FONT_SMALL,
-            text_color=COLORS["text_muted"], anchor="w",
+            text_color=COLORS["text_muted"], anchor=rtl_anchor(), justify=rtl_justify(),
         )
-        self.duplicate_count_label.grid(row=5, column=0, sticky="ew", padx=20, pady=(0, 12))
+        self.duplicate_count_label.grid(row=7, column=0, sticky="ew", padx=20, pady=(0, 12))
+
+        # --------------------------------------------------------------
+        # 5.4.0 — comparateur de dossiers (lecture seule, jamais de suppression)
+        # --------------------------------------------------------------
+        compare_card = ctk.CTkFrame(
+            scroll, fg_color=COLORS["panel"], corner_radius=20,
+            border_width=1, border_color=COLORS["border"],
+        )
+        compare_card.pack(fill="x", padx=24, pady=12)
+        compare_card.grid_columnconfigure((0, 1), weight=1)
+        ctk.CTkLabel(
+            compare_card, text=tr("COMPARATEUR DE DOSSIERS (LECTURE SEULE)"),
+            font=FONT_H2, text_color=COLORS["text"],
+            anchor=rtl_anchor(), justify=rtl_justify(),
+        ).grid(row=0, column=0, columnspan=2, sticky="w", padx=20, pady=(16, 4))
+        ctk.CTkLabel(
+            compare_card,
+            text=(
+                "Comparaison récursive : tailles et dates réelles, SHA-256 uniquement pour "
+                "les fichiers de même taille. Dossiers utilisateur ou lecteurs amovibles sûrs. "
+                "Aucune suppression depuis ce panneau."
+            ),
+            font=FONT_SMALL, text_color=COLORS["text_muted"],
+            justify=rtl_justify(), anchor=rtl_anchor(),
+        ).grid(row=1, column=0, columnspan=2, sticky="w", padx=20, pady=(0, 10))
+        for column, (label, variable, command) in enumerate(
+            (
+                (tr("DOSSIER GAUCHE"), self.compare_left_var,
+                 lambda: self._choose_compare_folder("left")),
+                (tr("DOSSIER DROIT"), self.compare_right_var,
+                 lambda: self._choose_compare_folder("right")),
+            )
+        ):
+            ctk.CTkLabel(
+                compare_card, text=label, font=FONT_SMALL,
+                text_color=COLORS["text_muted"], anchor=rtl_anchor(),
+            ).grid(row=2, column=column, sticky="ew", padx=(20 if column == 0 else 8, 8))
+            entry = ctk.CTkEntry(
+                compare_card, textvariable=variable, height=32, font=FONT_SMALL,
+                fg_color=COLORS["bg"], border_color=COLORS["border"],
+                text_color=COLORS["text"], corner_radius=10,
+            )
+            entry.grid(row=3, column=column, sticky="ew", padx=(20 if column == 0 else 8, 8))
+            ctk.CTkButton(
+                compare_card, text=tr("CHOISIR LE DOSSIER GAUCHE") if column == 0
+                else tr("CHOISIR LE DOSSIER DROIT"),
+                height=30, font=FONT_SMALL, anchor=rtl_anchor(),
+                fg_color=COLORS["panel_light"], border_width=1,
+                border_color=COLORS["border"], text_color=COLORS["text"],
+                command=command,
+            ).grid(row=4, column=column, sticky="ew", padx=(20 if column == 0 else 8, 8), pady=(4, 6))
+        compare_actions = ctk.CTkFrame(compare_card, fg_color="transparent")
+        compare_actions.grid(row=5, column=0, columnspan=2, sticky="ew", padx=20, pady=(0, 8))
+        self.compare_start_button = ctk.CTkButton(
+            compare_actions, text=tr("COMPARER"), height=32, font=FONT_SMALL,
+            fg_color=COLORS["accent"], hover_color=COLORS["accent_hover"],
+            text_color=COLORS["bg"], anchor=rtl_anchor(),
+            command=self._start_compare,
+        )
+        self.compare_start_button.pack(side="left", padx=(0, 8))
+        self.compare_stop_button = ctk.CTkButton(
+            compare_actions, text=tr("ARRÊTER LA COMPARAISON"), height=32,
+            font=FONT_SMALL, fg_color=COLORS["panel_light"], border_width=1,
+            border_color=COLORS["border"], text_color=COLORS["text"],
+            state="disabled", command=self._cancel_compare,
+        )
+        self.compare_stop_button.pack(side="left")
+        self.compare_progress = ctk.CTkProgressBar(
+            compare_card, height=8, progress_color=COLORS["accent"], fg_color=COLORS["border"],
+        )
+        self.compare_progress.set(0)
+        self.compare_progress.grid(row=6, column=0, columnspan=2, sticky="ew", padx=20, pady=(0, 6))
+        self.compare_status = ctk.CTkLabel(
+            compare_card, text="Prêt.", font=FONT_SMALL,
+            text_color=COLORS["text_muted"], anchor=rtl_anchor(), justify=rtl_justify(),
+        )
+        self.compare_status.grid(row=7, column=0, columnspan=2, sticky="ew", padx=20, pady=(0, 8))
+        self.compare_boxes: dict[str, ctk.CTkTextbox] = {}
+        for index, (key, title) in enumerate(
+            (
+                ("left_only", "SEULEMENT À GAUCHE"),
+                ("right_only", "SEULEMENT À DROITE"),
+                ("different", "DIFFÉRENTS"),
+                ("identical", "IDENTIQUES"),
+            )
+        ):
+            column, row = index % 2, index // 2
+            frame = ctk.CTkFrame(
+                compare_card, fg_color=COLORS["bg"], corner_radius=12,
+                border_width=1, border_color=COLORS["border"],
+            )
+            frame.grid(row=8 + row, column=column, sticky="nsew",
+                       padx=(20 if column == 0 else 8, 8), pady=(0, 10))
+            frame.grid_columnconfigure(0, weight=1)
+            ctk.CTkLabel(
+                frame, text=tr(title), font=FONT_H3, text_color=COLORS["text"],
+                anchor=rtl_anchor(), justify=rtl_justify(),
+            ).grid(row=0, column=0, sticky="ew", padx=10, pady=(8, 2))
+            box = ctk.CTkTextbox(
+                frame, height=110, font=FONT_SMALL,
+                fg_color=COLORS["panel"], text_color=COLORS["text"],
+                border_width=1, border_color=COLORS["border"],
+            )
+            box.grid(row=1, column=0, sticky="nsew", padx=8, pady=(0, 10))
+            box.configure(state="disabled")
+            self.compare_boxes[key] = box
 
         # --------------------------------------------------------------
         # Filtres réels : aucun nouveau scan, uniquement les résultats
@@ -4621,35 +5064,195 @@ class TheGoldenCleanApp(ctk.CTk):
         )
 
     # ------------------------------------------------------------------
+    # 5.4.0 — comparateur de dossiers (lecture seule, annulable, borné)
+    # ------------------------------------------------------------------
+    def _choose_compare_folder(self, side: str) -> None:
+        folder = filedialog.askdirectory(
+            parent=self, title="Choisir le dossier " + ("gauche" if side == "left" else "droit")
+        )
+        if not folder:
+            return
+        candidate = Path(folder)
+        if not folder_compare.is_allowed_root(candidate):
+            messagebox.showerror(
+                "Dossier refusé",
+                "Seuls les dossiers de ton profil et les lecteurs amovibles sûrs "
+                "sont autorisés (jamais System32, Windows ou les outils de sécurité).",
+                parent=self,
+            )
+            return
+        (self.compare_left_var if side == "left" else self.compare_right_var).set(str(candidate))
+        self.compare_status.configure(text=f"Dossier {side} : {candidate}")
+
+    def _start_compare(self) -> None:
+        if self.compare_running:
+            messagebox.showinfo("Comparateur", "Une comparaison est déjà en cours.", parent=self)
+            return
+        left, right = self.compare_left_var.get().strip(), self.compare_right_var.get().strip()
+        if not left or not right:
+            messagebox.showinfo(
+                "Comparateur", "Choisis les deux dossiers à comparer.", parent=self
+            )
+            return
+        for path in (left, right):
+            if not folder_compare.is_allowed_root(Path(path)):
+                messagebox.showerror("Dossier refusé", f"Emplacement non autorisé :\n{path}", parent=self)
+                return
+        event = threading.Event()
+        self.compare_cancel = event
+        self.compare_running = True
+        self.compare_start_button.configure(state="disabled")
+        self.compare_stop_button.configure(state="normal")
+        self.compare_status.configure(text="COMPARAISON EN COURS — lecture seule…")
+        self.compare_progress.set(0)
+        for box in self.compare_boxes.values():
+            box.configure(state="normal")
+            box.delete("1.0", "end")
+            box.configure(state="disabled")
+        threading.Thread(
+            target=self._compare_worker, args=(left, right, event),
+            daemon=True, name="tgc-compare",
+        ).start()
+
+    def _compare_worker(self, left: str, right: str, event: threading.Event) -> None:
+        def progress(done: int, total: int, message: str) -> None:
+            if event.is_set():
+                return
+            self.after(
+                0,
+                lambda: (
+                    self.compare_progress.set(min(1.0, max(0.0, done / max(1, total)))),
+                    self.compare_status.configure(
+                        text=f"{message} — {done}/{total}"
+                    ),
+                ),
+            )
+
+        try:
+            result = folder_compare.compare_folders(left, right, event, progress)
+            error = None
+        except Exception as exc:
+            result, error = None, str(exc)
+            log(f"Comparateur : erreur ({exc})", "WARNING")
+        self.after(0, lambda: self._finish_compare(result, error, event.is_set()))
+
+    def _cancel_compare(self) -> None:
+        if self.compare_running and self.compare_cancel is not None:
+            self.compare_cancel.set()
+            self.compare_status.configure(text="ANNULATION EN COURS…")
+
+    def _finish_compare(self, result: dict | None, error: str | None, cancelled: bool) -> None:
+        self.compare_running = False
+        self.compare_cancel = None
+        self._alive_button(self.compare_start_button, state="normal")
+        self._alive_button(self.compare_stop_button, state="disabled")
+        if error:
+            self.compare_status.configure(text=f"ÉCHEC — {error}")
+            return
+        if not result:
+            return
+        self.compare_result = result
+        for key, box in self.compare_boxes.items():
+            rows = result.get(key) or []
+            text = "\n".join(
+                f"{row.get('path', '')}  ·  {row.get('size', '')}  ·  {row.get('modified', '')}"
+                + (f"  ·  {row.get('detail', '')}" if row.get("detail") else "")
+                for row in rows
+            ) or "Aucun élément."
+            box.configure(state="normal")
+            box.delete("1.0", "end")
+            box.insert("1.0", text)
+            box.configure(state="disabled")
+        self.compare_progress.set(1.0 if not cancelled else 0.0)
+        skipped = len(result.get("skipped") or [])
+        self.compare_status.configure(
+            text=(
+                f"{'ANNULÉ' if cancelled else 'TERMINÉ'} — "
+                f"{len(result['left_only'])} gauche, {len(result['right_only'])} droite, "
+                f"{len(result['different'])} différents, {len(result['identical'])} identiques"
+                + (f", {skipped} ignoré(s)" if skipped else "")
+                + "  ·  lecture seule, aucune suppression."
+            )
+        )
+
+    @staticmethod
+    def _alive_button(button, **kwargs) -> None:
+        try:
+            if button is not None and bool(button.winfo_exists()):
+                button.configure(**kwargs)
+        except Exception:
+            pass
+
+    # ------------------------------------------------------------------
     # Doublons (lecture seule, suppression par la Corbeille uniquement)
     # ------------------------------------------------------------------
     def _scan_duplicates(self) -> None:
-        """Lance l'analyse des doublons dans un thread annulable."""
+        """Lance un scan annulable : hash SHA-256 OU similarité de nom."""
         if self.duplicate_scanning:
             messagebox.showinfo("Doublons", "Une analyse est déjà en cours.", parent=self)
             return
+        mode = self.duplicate_mode.get()
         event = threading.Event()
         self.duplicate_cancel = event
         self.duplicate_scanning = True
+        self._scan_mode = mode
         self.duplicate_stop_button.configure(state="normal")
+        self.duplicate_progress.set(0)
         self.duplicate_status.configure(
-            text="ANALYSE EN COURS — dossiers publics, fichiers 4 Ko – 512 Mo…"
+            text=(
+                "ANALYSE EN COURS — similarité des noms (lecture seule)…"
+                if mode == "fuzzy"
+                else "ANALYSE EN COURS — taille puis SHA-256 (lecture seule)…"
+            )
         )
         threading.Thread(
-            target=self._duplicate_worker, args=(event,),
+            target=self._duplicate_worker, args=(event, mode),
             daemon=True, name="tgc-duplicates",
         ).start()
 
-    def _duplicate_worker(self, event: threading.Event) -> None:
+    def _duplicate_worker(self, event: threading.Event, mode: str) -> None:
+        def progress(done: int, total: int, message: str) -> None:
+            if event.is_set():
+                return
+            now = time.monotonic()
+            if now - self._dup_progress_last < 0.12:
+                return
+            self._dup_progress_last = now
+            self.after(
+                0,
+                lambda: (
+                    self.duplicate_progress.set(min(1.0, max(0.0, done / max(1, total)))),
+                    self.duplicate_status.configure(
+                        text=f"{message} — {done}/{total} (annulable)"
+                    ),
+                ),
+            )
+
         try:
-            groups = duplicates.scan_duplicates(max_groups=40, cancel_event=event)
+            if mode == "fuzzy":
+                try:
+                    threshold = float(self.duplicate_threshold.get())
+                except ValueError:
+                    threshold = duplicates.DEFAULT_FUZZY_SCORE
+                groups = duplicates.scan_fuzzy_duplicates(
+                    min_score=threshold, max_groups=40,
+                    cancel_event=event, progress=progress,
+                )
+            else:
+                groups = duplicates.scan_duplicates(max_groups=40, cancel_event=event)
             error = None
         except Exception as exc:
             groups, error = [], str(exc)
             log(f"Scan doublons : erreur ({exc})", "WARNING")
         self.after(
-            0, lambda: self._finish_duplicate_scan(groups, error, event.is_set())
+            0, lambda: self._finish_duplicate_scan(groups, error, event.is_set(), mode)
         )
+
+    def _duplicate_progress(self, done: int, total: int, message: str) -> None:
+        if self._alive(getattr(self, "duplicate_progress", None)):
+            self.duplicate_progress.set(min(1.0, max(0.0, done / max(1, total))))
+        if self._alive(getattr(self, "duplicate_status", None)):
+            self.duplicate_status.configure(text=f"{message} — {done}/{total}")
 
     def _cancel_duplicate_scan(self) -> None:
         if self.duplicate_scanning and self.duplicate_cancel is not None:
@@ -4657,37 +5260,53 @@ class TheGoldenCleanApp(ctk.CTk):
             self.duplicate_status.configure(text="ANNULATION EN COURS…")
 
     def _finish_duplicate_scan(
-        self, groups: list[dict], error: str | None, cancelled: bool
+        self, groups: list[dict], error: str | None, cancelled: bool,
+        mode: str | None = None,
     ) -> None:
+        mode = mode or getattr(self, "_scan_mode", "hash")
         self.duplicate_scanning = False
         self.duplicate_cancel = None
         self.duplicate_stop_button.configure(state="disabled")
-        self.duplicate_groups = groups or []
+        # Les deux modes coexistent : un nouveau scan ne remplace que ses
+        # propres groupes, jamais ceux de l'autre mode.
+        kept = [
+            group for group in self.duplicate_groups
+            if str(group.get("mode", "hash")) != mode
+        ]
+        self.duplicate_groups = kept + list(groups or [])
         self.selected_duplicate = None
         self._render_duplicate_rows()
         self._refresh_filtered_files()
         self._flush_pending_rebuild()
+        self.duplicate_progress.set(1.0 if not cancelled else 0.0)
+        same_mode = [
+            group for group in self.duplicate_groups
+            if str(group.get("mode", "hash")) == mode
+        ]
         if error:
             self.duplicate_status.configure(text=f"ÉCHEC — {error}")
         elif cancelled:
             self.duplicate_status.configure(
-                text=f"ANALYSE ANNULÉE — {len(self.duplicate_groups)} groupes partiels."
+                text=f"ANALYSE ANNULÉE — {len(same_mode)} groupe(s) partiel(s) en mode {mode}."
             )
         else:
             wasted = sum(
-                group["size"] * (group["count"] - 1)
-                for group in self.duplicate_groups
+                max(group.get("sizes", {}).values(), default=group.get("size", 0))
+                * (group.get("count", 1) - 1)
+                for group in same_mode
             )
+            label = "noms proches" if mode == "fuzzy" else "SHA-256"
             self.duplicate_status.configure(
                 text=(
-                    f"TERMINÉ — {len(self.duplicate_groups)} groupes, "
-                    f"{utils.format_size(wasted)} récupérables (corbeille seulement)."
+                    f"TERMINÉ — {len(same_mode)} groupe(s) {label}, "
+                    f"{utils.format_size(wasted)} récupérables (corbeille seulement). "
+                    "Aucune case cochée automatiquement."
                 )
             )
 
     def _render_duplicate_rows(self) -> None:
         # Les filtres ne recalculent rien : ils ne font que masquer des groupes
-        # déjà obtenus par le scan (SHA-256 + tailles réelles).
+        # déjà obtenus par les scans (SHA-256 et/ou similarité de nom).
         groups, _visible, _total = file_filters.filter_duplicate_groups(
             self.duplicate_groups, self.file_filter
         )
@@ -4695,10 +5314,19 @@ class TheGoldenCleanApp(ctk.CTk):
         rows = []
         for index, group in enumerate(groups):
             paths = group.get("paths") or []
+            mode = str(group.get("mode", "hash"))
+            score = group.get("score")
+            score_text = (
+                f"FLOU {float(score) * 100:.0f} %" if mode == "fuzzy" and score is not None
+                else "HASH 100 %"
+            )
             rows.append(
                 {
-                    "hash": str(group.get("hash", ""))[:16] + "…",
-                    "size": utils.format_size(group.get("size", 0)),
+                    "score": score_text,
+                    "hash": (str(group.get("hash", ""))[:16] + "…") if mode == "hash" else "—",
+                    "size": utils.format_size(
+                        max(group.get("sizes", {}).values(), default=group.get("size", 0))
+                    ),
                     "count": str(group.get("count", len(paths))),
                     "path": str(paths[0]) if paths else "—",
                     "_index": index,
@@ -4720,11 +5348,11 @@ class TheGoldenCleanApp(ctk.CTk):
         self.selected_duplicate = index if isinstance(index, int) else None
 
     def _recycle_duplicates(self) -> None:
-        """Envoie les copies surnuméraires à la corbeille après résumé exact."""
+        """Ouvre une sélection sans aucune case cochée, puis un résumé exact."""
         index = self.selected_duplicate
         if index is None or not 0 <= index < len(self.duplicate_filtered):
             messagebox.showinfo(
-                "Doublons", "Sélectionne un groupe dans la liste.", parent=self
+                "Doublons", tr("Sélectionne un élément dans la liste."), parent=self
             )
             return
         shown = self.duplicate_filtered[index]
@@ -4732,58 +5360,143 @@ class TheGoldenCleanApp(ctk.CTk):
         if not 0 <= source_index < len(self.duplicate_groups):
             return
         group = self.duplicate_groups[source_index]
-        # On n'envoie à la corbeille que les copies restant visibles après filtrage.
         paths = list(shown.get("paths") or [])
         if len(paths) < 2:
             return
-        keep, redundant = paths[0], paths[1:]
-        expected = str(group.get("hash", "")).lower()
-        expected_size = int(group.get("size", 0))
 
-        # Double vérification juste avant la suppression : whitelist, chemin
-        # public et empreinte identique à celle du scan.
-        for path in [keep, *redundant]:
+        dialog = ctk.CTkToplevel(self)
+        dialog.title("Choisir les fichiers à envoyer à la corbeille")
+        dialog.transient(self)
+        dialog.geometry("760x460")
+        dialog.resizable(False, False)
+        dialog.grid_columnconfigure(0, weight=1)
+        dialog.grid_rowconfigure(1, weight=1)
+        ctk.CTkLabel(
+            dialog,
+            text=(
+                "Aucune case n'est cochée automatiquement. Coche les fichiers à "
+                "envoyer à la Corbeille ; garde au moins une copie."
+            ),
+            font=FONT_BODY, text_color=COLORS["text"],
+            anchor=rtl_anchor(), justify=rtl_justify(), wraplength=700,
+        ).grid(row=0, column=0, sticky="ew", padx=18, pady=(14, 8))
+        scroll = ctk.CTkScrollableFrame(dialog, fg_color=COLORS["panel"])
+        scroll.grid(row=1, column=0, sticky="nsew", padx=18, pady=(0, 8))
+        scroll.grid_columnconfigure(0, weight=1)
+        checks: dict[str, ctk.BooleanVar] = {}
+        sizes = group.get("sizes") if isinstance(group.get("sizes"), dict) else {}
+        for row_index, path in enumerate(paths):
+            variable = ctk.BooleanVar(value=False)  # jamais coché automatiquement
+            checks[path] = variable
+            size = utils.format_size(sizes.get(path, group.get("size", 0)))
+            ctk.CTkCheckBox(
+                scroll,
+                text=f"{Path(path).name}  ·  {size}\n{path}",
+                variable=variable, font=FONT_SMALL,
+                checkbox_width=16, checkbox_height=16,
+                fg_color=COLORS["danger"], hover_color=tint(COLORS["danger"], 0.7),
+                anchor=rtl_anchor(), justify=rtl_justify(),
+            ).grid(row=row_index, column=0, sticky="ew", padx=10, pady=4)
+        actions = ctk.CTkFrame(dialog, fg_color="transparent")
+        actions.grid(row=2, column=0, sticky="ew", padx=18, pady=(0, 14))
+
+        def confirm() -> None:
+            selected = [path for path, variable in checks.items() if variable.get()]
+            if not selected:
+                messagebox.showinfo(
+                    "Doublons", tr("Sélectionne au moins un fichier."), parent=dialog
+                )
+                return
+            if len(selected) >= len(paths):
+                messagebox.showwarning(
+                    "Doublons", "Garde au moins une copie (décoche un fichier).", parent=dialog
+                )
+                return
+            dialog.destroy()
+            self._verify_and_recycle(group, source_index, paths, selected)
+
+        ctk.CTkButton(
+            actions, text="→ CORBEILLE (SÉLECTION)", height=34, font=FONT_SMALL,
+            fg_color=tint(COLORS["danger"], 0.18), border_width=1,
+            border_color=tint(COLORS["danger"], 0.45), text_color=COLORS["danger"],
+            anchor=rtl_anchor(), command=confirm,
+        ).pack(side="left", padx=(0, 8))
+        ctk.CTkButton(
+            actions, text="ANNULER", height=34, font=FONT_SMALL,
+            fg_color=COLORS["panel_light"], border_width=1,
+            border_color=COLORS["border"], text_color=COLORS["text"],
+            anchor=rtl_anchor(), command=dialog.destroy,
+        ).pack(side="left")
+
+    def _verify_and_recycle(
+        self, group: dict, source_index: int, paths: list[str], selected: list[str]
+    ) -> None:
+        """Revérifie tout, affiche le résumé exact, puis utilise la Corbeille."""
+        mode = str(group.get("mode", "hash"))
+        sizes = group.get("sizes") if isinstance(group.get("sizes"), dict) else {}
+        expected_hash = str(group.get("hash", "")).lower()
+        kept = [path for path in paths if path not in selected]
+
+        for path in paths:
             if not duplicates.is_public_path(path):
                 messagebox.showerror(
-                    "Sécurité",
-                    f"Chemin hors des dossiers publics autorisés :\n{path}",
+                    "Sécurité", f"Chemin hors des dossiers publics autorisés :\n{path}",
                     parent=self,
                 )
                 return
             try:
-                if Path(path).stat().st_size != expected_size:
-                    raise ValueError("taille modifiée")
-            except (OSError, ValueError):
+                actual = Path(path).stat().st_size
+                expected = int(sizes.get(path, group.get("size", 0)))
+            except (OSError, TypeError, ValueError):
                 messagebox.showerror(
-                    "Sécurité", f"Fichier modifié depuis l'analyse :\n{path}", parent=self
+                    "Sécurité", f"Fichier inaccessible depuis l'analyse :\n{path}", parent=self
                 )
                 return
-            if duplicates.hash_file(path) != expected:
+            if actual != expected:
+                messagebox.showerror(
+                    "Sécurité", f"Taille modifiée depuis l'analyse :\n{path}", parent=self
+                )
+                return
+            if mode == "hash" and duplicates.hash_file(path) != expected_hash:
                 messagebox.showerror(
                     "Sécurité", f"Empreinte modifiée depuis l'analyse :\n{path}", parent=self
                 )
                 return
+            if mode == "fuzzy":
+                score = duplicates.name_similarity(Path(kept[0]).name, Path(path).name)
+                if score + 0.001 < float(group.get("score", 0)):
+                    messagebox.showerror(
+                        "Sécurité", f"Nom modifié depuis l'analyse :\n{path}", parent=self
+                    )
+                    return
 
-        listing = "\n".join(f"  • {path}" for path in redundant)
-        total = expected_size * len(redundant)
+        listing = "\n".join(
+            f"  • {path}  ({utils.format_size(sizes.get(path, group.get('size', 0)))})"
+            for path in selected
+        )
+        total = sum(int(sizes.get(path, group.get("size", 0))) for path in selected)
+        header = (
+            f"Groupe SHA-256 {expected_hash[:16]}…\n\n"
+            if mode == "hash"
+            else f"Groupe noms proches — similarité {float(group.get('score', 0)) * 100:.0f} %\n\n"
+        )
         if not messagebox.askyesno(
             "Corbeille — doublons",
-            (
-                f"Groupe SHA-256 {expected[:16]}…\n\n"
-                f"Conservé : {keep}\n\n"
-                f"À envoyer à la corbeille ({len(redundant)} fichier(s), "
-                f"{utils.format_size(total)}) :\n{listing}\n\n"
-                "Aucune suppression définitive."
-            ),
+            header
+            + f"Conservé(s) : {', '.join(Path(p).name for p in kept)}\n\n"
+            + f"À envoyer à la corbeille ({len(selected)} fichier(s), "
+            + f"{utils.format_size(total)}) :\n{listing}\n\n"
+            + "Aucune suppression définitive.",
             parent=self,
         ):
+            log("Doublons : suppression annulée après résumé.")
             return
 
         results: list[tuple[bool, str, str]] = []
-        for path in redundant:
+        for path in selected:
             ok, message = storage.send_to_recycle_bin(path)
             results.append((ok, path, message))
-            log(f"Doublon → corbeille : {path} — {message}")
+            log(f"Doublon ({mode}) → corbeille : {path} — {message}")
         failures = [item for item in results if not item[0]]
         if failures:
             messagebox.showerror(
@@ -4799,13 +5512,14 @@ class TheGoldenCleanApp(ctk.CTk):
                 f"({utils.format_size(total)} récupérables).",
                 parent=self,
             )
-        remaining = [
-            item for item in (group.get("paths") or []) if str(item) not in redundant
-        ]
+        sent = {item[1] for item in results if item[0]}
+        remaining = [item for item in (group.get("paths") or []) if item not in sent]
         if len(remaining) >= 2:
             group["paths"] = remaining
             group["count"] = len(remaining)
-        else:
+            for path in sent:
+                group.get("sizes", {}).pop(path, None)
+        elif 0 <= source_index < len(self.duplicate_groups):
             self.duplicate_groups.pop(source_index)
         self.selected_duplicate = None
         self._render_duplicate_rows()
@@ -5315,6 +6029,66 @@ class TheGoldenCleanApp(ctk.CTk):
         ).pack(pady=(0, 12))
 
         ctk.CTkLabel(
+            card, text=tr("MINUTEUR DE SESSION"), font=FONT_H3,
+            text_color=COLORS["text"], anchor=rtl_anchor(), justify=rtl_justify(),
+        ).pack(pady=(4, 6))
+        self.session_enabled_var = ctk.BooleanVar(value=self.session.config["enabled"])
+        self.session_reminder_var = ctk.BooleanVar(value=self.session.config["reminder"])
+        session_row = ctk.CTkFrame(card, fg_color="transparent")
+        ctk.CTkCheckBox(
+            session_row, text=tr("ACTIVER LE MINUTEUR"), variable=self.session_enabled_var,
+            font=FONT_SMALL, checkbox_width=14, checkbox_height=14,
+            fg_color=COLORS["accent"], hover_color=tint(COLORS["accent"], 0.7),
+            command=self._toggle_session_timer,
+        ).pack(side="left", padx=(0, 10))
+        options = ("30", "60", "90", tr("PERSONNALISÉ"))
+        current = (
+            tr("PERSONNALISÉ") if self.session.config["minutes"] == 0
+            else str(self.session.config["minutes"])
+        )
+        self.session_minutes_combo = ctk.CTkOptionMenu(
+            session_row, values=options, variable=ctk.StringVar(value=current),
+            width=130, height=32, font=FONT_SMALL,
+            command=self._set_session_minutes,
+        )
+        self.session_minutes_combo.pack(side="left", padx=(0, 10))
+        self.session_custom_var = ctk.StringVar(value=str(self.session.config["custom"]))
+        self.session_custom_entry = ctk.CTkEntry(
+            session_row, textvariable=self.session_custom_var, width=70, height=32,
+            font=FONT_SMALL, placeholder_text="min",
+        )
+        self.session_custom_entry.pack(side="left", padx=(0, 10))
+        ctk.CTkButton(
+            session_row, text="OK", width=40, height=32, font=FONT_SMALL,
+            fg_color=COLORS["accent"], text_color=COLORS["bg"],
+            command=self._set_session_custom,
+        ).pack(side="left")
+        session_row.pack(pady=(0, 6))
+        ctk.CTkCheckBox(
+            card, text=tr("RAPPEL : NETTOYER MAINTENANT"),
+            variable=self.session_reminder_var, font=FONT_SMALL,
+            checkbox_width=14, checkbox_height=14, fg_color=COLORS["accent"],
+            hover_color=tint(COLORS["accent"], 0.7),
+            command=self._toggle_session_reminder,
+        ).pack(anchor=rtl_anchor(), pady=(0, 6))
+        ctk.CTkButton(
+            card, text=tr("RÉARMER"), height=30, width=130, font=FONT_SMALL,
+            fg_color=COLORS["panel_light"], border_width=1,
+            border_color=COLORS["border"], text_color=COLORS["text"],
+            command=self._rearm_session,
+        ).pack(anchor=rtl_anchor(), pady=(0, 6))
+        ctk.CTkLabel(
+            card,
+            text=(
+                "Compte à rebours dans la barre latérale. À la fin : notification locale "
+                "uniquement — aucun nettoyage, aucune fermeture, aucune donnée envoyée."
+            ),
+            font=FONT_SMALL, text_color=COLORS["text_muted"],
+            justify=rtl_justify(), anchor=rtl_anchor(),
+        ).pack(pady=(0, 12))
+        self._refresh_session_ui()
+
+        ctk.CTkLabel(
             card, text="MODE KIOSQUE", font=FONT_H3, text_color=COLORS["text"]
         ).pack(pady=(4, 6))
         self.kiosk_toggle_button = ctk.CTkButton(
@@ -5621,7 +6395,7 @@ class TheGoldenCleanApp(ctk.CTk):
         if not _dev_semver_ok(pc_new) or not _dev_semver_ok(android_new):
             messagebox.showerror(
                 "Versions",
-                "Utilise une version stable au format X.Y.Z (ex. 5.3.0).\n"
+                "Utilise une version stable au format X.Y.Z (ex. 5.4.0).\n"
                 "Aucun suffixe bêta / rc n'est accepté.",
                 parent=self,
             )
@@ -5953,7 +6727,7 @@ class TheGoldenCleanApp(ctk.CTk):
         ).pack(side="left")
         ctk.CTkEntry(
             version_row, textvariable=self.dev_pc_next_var, width=110, height=34,
-            font=FONT_SMALL, placeholder_text="5.3.0",
+            font=FONT_SMALL, placeholder_text="5.4.0",
         ).pack(side="left", padx=(6, 14))
         ctk.CTkLabel(
             version_row, text="ANDROID", font=FONT_SMALL, text_color=COLORS["text_muted"]

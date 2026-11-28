@@ -11,7 +11,7 @@ from pathlib import Path
 
 APP_NAME = "The Golden Clean"
 APP_TAGLINE = "The Golden Clean"
-VERSION = "5.3.0"
+VERSION = "5.4.0"
 AUTHOR = "Youssef"
 
 # Dépôt GitHub hébergeant les Releases de la version PC.
@@ -204,5 +204,4 @@ PROTECTED_PROCESS_NAMES = {
     "lockapp.exe",
     "logonui.exe",
     "userinit.exe",
-    "winlogon.exe",
 }

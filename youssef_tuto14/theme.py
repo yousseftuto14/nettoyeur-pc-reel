@@ -122,7 +122,9 @@ def apply_high_contrast(enabled: bool, persist: bool = True) -> bool:
     reconstruction différée pendant un nettoyage ou un scan.
     """
     value = settings.set_high_contrast(enabled) if persist else bool(enabled)
-    apply_theme(persist=False)
+    # Même avec persist=False (aperçu / smoke), la palette doit réellement
+    # basculer : on transmet l'état voulu à apply_theme.
+    apply_theme(persist=False, high_contrast=value)
     log(f"Contraste renforcé : {'activé' if value else 'désactivé'}.")
     return value
 
@@ -226,7 +228,7 @@ def refresh_custom_palette() -> dict:
     return CUSTOM_PALETTE
 
 
-def palette_for(mode: str | None = None) -> dict:
+def palette_for(mode: str | None = None, high_contrast: bool | None = None) -> dict:
     """Copie de la palette demandée, aplatie si le mode faible encre est actif.
 
     Les palettes d'origine restent intactes : les fonds sont unifiés, les
@@ -237,7 +239,8 @@ def palette_for(mode: str | None = None) -> dict:
     target = settings.normalize_appearance(mode if mode is not None else current_mode())
     if target == "Custom":
         refresh_custom_palette()
-    colors = dict(HC_PALETTES[target] if is_high_contrast() else PALETTES[target])
+    use_hc = is_high_contrast() if high_contrast is None else bool(high_contrast)
+    colors = dict(HC_PALETTES[target] if use_hc else PALETTES[target])
     if is_low_ink():
         colors["panel"] = colors["bg"]
         colors["panel_light"] = colors["bg"]
@@ -246,7 +249,9 @@ def palette_for(mode: str | None = None) -> dict:
     return colors
 
 
-def apply_theme(mode: str | None = None, persist: bool = False) -> str:
+def apply_theme(
+    mode: str | None = None, persist: bool = False, high_contrast: bool | None = None
+) -> str:
     """Applique un thème et retourne le mode normalisé.
 
     Modes possibles : ``Light`` (Or / Clair), ``Dark`` (Or / Sombre),
@@ -258,7 +263,7 @@ def apply_theme(mode: str | None = None, persist: bool = False) -> str:
     ctk.set_appearance_mode(CTK_MODES[target])
     config.APPEARANCE = target
     config.COLORS.clear()
-    config.COLORS.update(palette_for(target))
+    config.COLORS.update(palette_for(target, high_contrast))
     if persist:
         settings.set_appearance(target)
         log(f"Apparence : {target} enregistrée.")

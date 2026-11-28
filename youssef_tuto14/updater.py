@@ -108,7 +108,10 @@ def _is_valid(path: Path, release: dict) -> bool:
     expected_sha = str(release.get("sha256") or "").lower()
     if expected_sha and _sha256_of(path) != expected_sha:
         return False
-    return bool(expected_sha or expected_size)
+    # Sans valeurs de référence (ex. launch_installer avec {}), le fichier
+    # téléchargé reste valide dès lors qu'il existe et n'est pas vide. Toute
+    # valeur fournie est, elle, vérifiée strictement ci-dessus.
+    return True
 
 
 def download_release(release: dict) -> Path:

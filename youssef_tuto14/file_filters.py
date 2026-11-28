@@ -159,13 +159,23 @@ def filter_duplicate_groups(
             continue
         if size < filters.min_bytes:
             continue
+        # Les groupes flous (5.4.0) portent une taille réelle par chemin :
+        # un filtre de taille doit utiliser la taille du fichier, pas celle
+        # du représentant du groupe.
+        sizes = group.get("sizes") if isinstance(group.get("sizes"), dict) else {}
         surviving: list[str] = []
         for path in paths:
             try:
                 modified = date.fromtimestamp(os.path.getmtime(path))
             except OSError:
                 continue  # fichier disparu depuis le scan : on n'invente rien
-            if filters.matches(path, size, modified, today):
+            try:
+                path_size = int(sizes.get(path, size))
+            except (TypeError, ValueError):
+                continue
+            if path_size < filters.min_bytes:
+                continue
+            if filters.matches(path, path_size, modified, today):
                 surviving.append(path)
         if len(surviving) < 2:
             continue

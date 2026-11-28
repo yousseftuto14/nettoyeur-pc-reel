@@ -26,10 +26,19 @@ DEFAULTS = {
     "kiosk_mode": False,         # plein écran réversible, PAS un verrouillage
     "high_contrast": False,      # contraste renforcé, cumulable avec tous les modes
     "language": "fr",            # "fr" (défaut) ou "ar" ; RTL partiel, voir i18n.py
+    # 5.4.0 — ordre des cartes du tableau de bord (aucune carte ne peut disparaître)
+    "dashboard_order": ["cpu", "ram", "gpu", "net"],
+    # 5.4.0 — minuteur de session purement local (aucune action automatique)
+    "session_timer_enabled": False,
+    "session_timer_minutes": 60,     # 30 / 60 / 90 / 0 = personnalisé
+    "session_timer_custom": 45,      # minutes, utilisé quand minutes == 0
+    "session_timer_reminder": True,  # propose « nettoyer maintenant », sans rien lancer
 }
 
 APPEARANCE_MODES = ("Light", "Dark", "Night", "Custom")
 FONT_SCALES = (1.0, 1.15, 1.30)
+DASHBOARD_CARD_IDS = ("cpu", "ram", "gpu", "net")
+SESSION_PRESETS = (30, 60, 90)
 HEX_COLOR = re.compile(r"^#[0-9A-Fa-f]{6}$")
 CUSTOM_COLOR_KEYS = ("custom_accent", "custom_bg", "custom_text")
 
@@ -189,6 +198,117 @@ def set_language(lang: str) -> str:
     data["language"] = value
     save(data)
     return value
+
+
+def normalize_dashboard_order(value) -> list[str]:
+    """Ordre des cartes : chaque identifiant connu apparaît exactement une fois.
+
+    Les valeurs inconnues sont ignorées, les doublons retirés et les cartes
+    manquantes ajoutées à leur position d'origine : aucune carte ne peut
+    disparaître de l'interface, même avec un settings.json corrompu.
+    """
+    raw = value if isinstance(value, (list, tuple)) else []
+    result: list[str] = []
+    for item in raw:
+        key = str(item or "").strip().lower()
+        if key in DASHBOARD_CARD_IDS and key not in result:
+            result.append(key)
+    for key in DASHBOARD_CARD_IDS:
+        if key not in result:
+            result.append(key)
+    return result
+
+
+def get_dashboard_order() -> list[str]:
+    """Ordre persistant des cartes du tableau de bord."""
+    return normalize_dashboard_order(load().get("dashboard_order"))
+
+
+def set_dashboard_order(order) -> list[str]:
+    """Persiste un ordre validé et le retourne."""
+    value = normalize_dashboard_order(order)
+    data = load()
+    data["dashboard_order"] = value
+    save(data)
+    return value
+
+
+def reset_dashboard_order() -> list[str]:
+    """Rétablit l'ordre d'origine des cartes."""
+    return set_dashboard_order(list(DASHBOARD_CARD_IDS))
+
+
+def move_dashboard_card(card_id: str, delta: int) -> list[str]:
+    """Déplace une carte d'une position (+1 = descendre, -1 = monter)."""
+    order = get_dashboard_order()
+    key = str(card_id or "").strip().lower()
+    try:
+        index = order.index(key)
+    except ValueError:
+        return order
+    target = max(0, min(len(order) - 1, index + int(delta)))
+    if target == index:
+        return order
+    order.pop(index)
+    order.insert(target, key)
+    return set_dashboard_order(order)
+
+
+def normalize_session_minutes(value) -> int:
+    """30 / 60 / 90 ou 0 pour « personnalisé » ; 60 par défaut."""
+    try:
+        minutes = int(float(value))
+    except (TypeError, ValueError):
+        return 60
+    if minutes in SESSION_PRESETS or minutes == 0:
+        return minutes
+    return 60
+
+
+def normalize_custom_minutes(value) -> int:
+    """Durée personnalisée bornée entre 1 et 1440 minutes."""
+    try:
+        minutes = int(float(value))
+    except (TypeError, ValueError):
+        return int(DEFAULTS["session_timer_custom"])
+    return max(1, min(1440, minutes))
+
+
+def get_session_timer() -> dict:
+    """Réglage persistant complet du minuteur (aucune action automatique)."""
+    data = load()
+    minutes = normalize_session_minutes(data.get("session_timer_minutes"))
+    custom = normalize_custom_minutes(data.get("session_timer_custom"))
+    return {
+        "enabled": bool(data.get("session_timer_enabled", False)),
+        "minutes": minutes,
+        "custom": custom,
+        "effective_minutes": custom if minutes == 0 else minutes,
+        "reminder": bool(data.get("session_timer_reminder", True)),
+    }
+
+
+def set_session_timer(
+    enabled=None, minutes=None, custom=None, reminder=None
+) -> dict:
+    """Persiste les champs fournis du minuteur et retourne l'état complet."""
+    data = load()
+    current = get_session_timer()
+    if enabled is not None:
+        data["session_timer_enabled"] = bool(enabled)
+    if minutes is not None:
+        data["session_timer_minutes"] = normalize_session_minutes(minutes)
+    if custom is not None:
+        data["session_timer_custom"] = normalize_custom_minutes(custom)
+    if reminder is not None:
+        data["session_timer_reminder"] = bool(reminder)
+    save(data)
+    return get_session_timer()
+
+
+def session_duration_seconds() -> int:
+    """Durée effective du minuteur, en secondes."""
+    return max(1, int(get_session_timer()["effective_minutes"]) * 60)
 
 
 def load() -> dict:
