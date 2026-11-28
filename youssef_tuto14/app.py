@@ -56,7 +56,7 @@ class YoussefTuto14App(ctk.CTk):
     def __init__(self) -> None:
         super().__init__()
         config.ensure_app_dirs()
-        log("Démarrage Youssef Tuto14 v3")
+        log(f"Démarrage Youssef Tuto14 v{VERSION}")
 
         ctk.set_appearance_mode(config.APPEARANCE)
         ctk.set_default_color_theme(config.COLOR_THEME)
@@ -98,6 +98,8 @@ class YoussefTuto14App(ctk.CTk):
         self.after(400, self._animate)
         if settings.should_auto_clean():
             self.after(5000, self._auto_clean_startup)
+        # Mise à jour entièrement automatique (aucun clic requis, UAC seulement).
+        self.after(2500, self._check_updates)
         self.protocol("WM_DELETE_WINDOW", self._on_close)
 
     def _auto_clean_startup(self) -> None:
@@ -1659,50 +1661,31 @@ class YoussefTuto14App(ctk.CTk):
         threading.Thread(target=worker, daemon=True, name="yt14-updater").start()
 
     def _offer_update(self, release: dict | None) -> None:
+        """Mode automatique : télécharge puis lance l'installateur sans clic."""
         if not release:
-            messagebox.showinfo(
-                "Mises à jour", "Tu es à jour. Aucune nouvelle version disponible.",
-                parent=self,
-            )
+            log("Mise à jour : aucune nouvelle version disponible.")
             return
-        notes = release.get("notes") or "Nouvelle version disponible."
-        question = (
-            f"Version {release['version']} disponible.\n\n"
-            f"{notes[:700]}\n\n"
-            "L'installateur sera téléchargé puis lancé avec ton accord (UAC). "
-            "Tes réglages et applications protégées seront conservés.\n\n"
-            "Installer maintenant ?"
+        log(
+            f"Mise à jour auto : version {release['version']} détectée, "
+            "téléchargement en cours."
         )
-        if not messagebox.askyesno("Mise à jour disponible", question, parent=self):
-            return
 
         def worker() -> None:
             try:
                 path = updater.download_release(release)
                 self.after(0, lambda: self._launch_update(path))
             except Exception as exc:
-                self.after(
-                    0,
-                    lambda: messagebox.showerror(
-                        "Mise à jour", f"Téléchargement refusé : {exc}", parent=self,
-                    ),
-                )
+                self.after(0, lambda: log(f"Mise à jour auto refusée : {exc}"))
 
         threading.Thread(target=worker, daemon=True, name="yt14-download").start()
 
     def _launch_update(self, path: Path) -> None:
+        log(f"Mise à jour auto : installateur prêt ({path}).")
         if updater.launch_installer(path):
-            messagebox.showinfo(
-                "Mise à jour", "Installation lancée. L'application va se fermer.",
-                parent=self,
-            )
-            self.after(300, self.destroy)
+            log("Mise à jour auto : installation lancée (UAC), fermeture de l'app.")
+            self.after(400, self.destroy)
         else:
-            messagebox.showerror(
-                "Mise à jour",
-                f"Impossible de lancer l'installation.\nFichier : {path}",
-                parent=self,
-            )
+            log(f"Mise à jour auto : lancement impossible ({path}).")
 
 
 def run() -> None:
