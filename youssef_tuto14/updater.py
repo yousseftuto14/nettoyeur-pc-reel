@@ -23,7 +23,7 @@ from .utils import log
 
 UPDATE_DIR = config.APP_DATA / "updates"
 UPDATE_HISTORY_FILE = config.UPDATE_HISTORY_FILE
-USER_AGENT = "TheGoldenClean-Updater/5.6"
+USER_AGENT = "TheGoldenClean-Updater/5.7"
 
 API_TIMEOUT_SECONDS = 15
 DOWNLOAD_TIMEOUT_SECONDS = 180
@@ -185,6 +185,84 @@ def check_latest(repo: str | None = None) -> dict | None:
         "size": size,
         "html_url": html_url,
     }
+
+
+def fetch_recent_releases(limit: int | None = None, repo: str | None = None) -> list[dict]:
+    """Deux dernières releases stables, telles que GitHub les fournit.
+
+    Utilise le même endpoint HTTPS et les mêmes garde-fous que
+    ``check_latest()``. Aucune valeur n'est calculée ni inventée : un champ
+    absent reste vide et sera affiché comme « non fournie ». En cas d'erreur
+    réseau, de JSON invalide ou de réponse inattendue, la liste est vide.
+    """
+    import urllib.error
+    import urllib.request
+
+    count = config.MAX_RELEASE_COMPARE if limit is None else max(0, min(10, int(limit)))
+    if count == 0:
+        return []
+    slug = str(repo or config.GITHUB_REPO).strip()
+    if not REPO_RE.fullmatch(slug):
+        log(f"Comparateur : dépôt invalide ({slug[:80]!r}).", "WARNING")
+        return []
+    url = f"https://api.github.com/repos/{slug}/releases?per_page={count * 3}"
+    request = urllib.request.Request(
+        url,
+        headers={"Accept": "application/vnd.github+json", "User-Agent": USER_AGENT},
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=API_TIMEOUT_SECONDS) as response:
+            if getattr(response, "status", 200) != 200:
+                raise ValueError(f"HTTP {getattr(response, 'status', '?')}")
+            payload = json.loads(response.read().decode("utf-8"))
+    except (urllib.error.URLError, TimeoutError, ValueError, OSError) as exc:
+        log(f"Comparateur : releases indisponibles ({exc})")
+        return []
+    if not isinstance(payload, list):
+        log("Comparateur : réponse GitHub inattendue.", "WARNING")
+        return []
+
+    releases: list[dict] = []
+    for item in payload:
+        if len(releases) >= count:
+            break
+        if not isinstance(item, dict) or item.get("draft") or item.get("prerelease"):
+            continue
+        tag = str(item.get("tag_name") or "").strip()
+        if not STABLE_TAG_RE.fullmatch(tag):
+            continue
+        assets = item.get("assets")
+        candidates = [
+            asset for asset in assets if isinstance(asset, dict)
+            and str(asset.get("name") or "").lower().endswith(".exe")
+        ] if isinstance(assets, list) else []
+        expected_name = "Installateur The Golden Clean.exe"
+        exact = [asset for asset in candidates if str(asset.get("name")) == expected_name]
+        asset = exact[0] if exact else (candidates[0] if len(candidates) == 1 else {})
+        try:
+            name = _safe_asset_name(asset.get("name")) if asset else ""
+            size = int(asset.get("size") or 0) if asset else 0
+        except (TypeError, ValueError):
+            name, size = "", 0
+        download_url = str(asset.get("browser_download_url") or "") if asset else ""
+        if not _allowed_https(download_url):
+            download_url = ""
+        html_url = str(item.get("html_url") or "")
+        if not _allowed_https(html_url):
+            html_url = f"https://github.com/{slug}/releases/tag/{tag}"
+        releases.append(
+            {
+                "tag": tag,
+                "date": str(item.get("published_at") or item.get("created_at") or "")[:40],
+                "name": name,
+                "size": size if 0 < size <= MAX_UPDATE_BYTES else 0,
+                "sha256": _digest_from_asset(asset.get("digest")) if asset else "",
+                "notes": str(item.get("body") or "")[:4000],
+                "html_url": html_url,
+                "download_url": download_url,
+            }
+        )
+    return releases
 
 
 def _sha256_of(path: Path) -> str:

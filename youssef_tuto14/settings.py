@@ -29,6 +29,9 @@ DEFAULTS = {
     # 5.6.0 — fond photo local (chemin absolu) ; "" = aucun fond.
     "photo_background": "",
     "language": "fr",            # "fr" (défaut) ou "ar" ; RTL partiel, voir i18n.py
+    # 5.7.0 — accessibilité et sons discrets (jamais de télémétrie).
+    "dyslexia_mode": False,      # police espacée, interlignage large, contraste doux
+    "sound_enabled": True,       # sons courts de fin d'opération, désactivable
     # 5.4.0 — ordre des cartes du tableau de bord (aucune carte ne peut disparaître)
     "dashboard_order": ["cpu", "ram", "gpu", "net"],
     # 5.4.0 — minuteur de session purement local (aucune action automatique)
@@ -258,6 +261,34 @@ def normalize_dashboard_order(value) -> list[str]:
         if key not in result:
             result.append(key)
     return result
+
+
+def get_dyslexia_mode() -> bool:
+    """Mode dyslexie persistant (police lisible et contraste doux)."""
+    return bool(load().get("dyslexia_mode", False))
+
+
+def set_dyslexia_mode(enabled: bool) -> bool:
+    """Persiste le mode dyslexie et retourne son nouvel état."""
+    value = bool(enabled)
+    data = load()
+    data["dyslexia_mode"] = value
+    save(data)
+    return value
+
+
+def get_sound_enabled() -> bool:
+    """Sons discrets persistants (jamais pendant une opération si désactivés)."""
+    return bool(load().get("sound_enabled", True))
+
+
+def set_sound_enabled(enabled: bool) -> bool:
+    """Persiste l'activation des sons et retourne leur nouvel état."""
+    value = bool(enabled)
+    data = load()
+    data["sound_enabled"] = value
+    save(data)
+    return value
 
 
 def get_dashboard_order() -> list[str]:

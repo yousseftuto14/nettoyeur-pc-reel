@@ -11,7 +11,7 @@ from pathlib import Path
 
 APP_NAME = "The Golden Clean"
 APP_TAGLINE = "The Golden Clean"
-VERSION = "5.6.0"
+VERSION = "5.7.0"
 AUTHOR = "Youssef"
 
 # Dépôt GitHub hébergeant les Releases de la version PC.
@@ -40,6 +40,8 @@ WHITELIST_FILE = APP_DATA / "protected_apps.json"
 WIDGETS_FILE = APP_DATA / "widgets.json"
 SETTINGS_FILE = APP_DATA / "settings.json"
 SETTINGS_HISTORY_FILE = APP_DATA / "settings_history.json"
+FAVORITES_FILE = APP_DATA / "favorite_tasks.json"
+PERMISSION_HISTORY_FILE = APP_DATA / "permission_history.json"
 CLEAN_HISTORY_FILE = APP_DATA / "clean_history.json"
 PROFILES_FILE = APP_DATA / "profiles.json"
 UPDATE_DIR = APP_DATA / "updates"
@@ -74,6 +76,11 @@ MAX_UPDATE_BYTES = 300 * 1024 * 1024   # taille maximale d'un installateur tél�
 MAX_PHOTO_BYTES = 12 * 1024 * 1024     # taille maximale d'une image de fond
 PHOTO_SUFFIXES = (".png", ".jpg", ".jpeg", ".bmp", ".gif", ".webp")
 UPDATE_HISTORY_LIMIT = 50             # entrées conservées dans l'historique local
+
+# 5.7.0 — favoris de nettoyage et journal des permissions (aucune borne implicite)
+MAX_FAVORITE_TASKS = 200              # identifiants de tâches favoris conservés
+PERMISSION_HISTORY_LIMIT = 400        # événements conservés dans le journal local
+MAX_RELEASE_COMPARE = 2               # deux dernières releases affichées côte à côte
 
 
 

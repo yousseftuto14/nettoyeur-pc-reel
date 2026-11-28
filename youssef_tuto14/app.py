@@ -29,10 +29,11 @@ import customtkinter as ctk
 
 from . import (
     benchmark, cleaner, clean_history, clean_profiles, config, desktop_widgets,
-    duplicates, file_filters, folder_compare, global_search, html_report, i18n,
-    lan_sync, monitor, notifications, preferences_io, processes, protection,
-    recycle_bin, release_signing, session_timer, settings, settings_history,
-    startup, storage, theme, tree_browser, updater, usb_scan, utils, version_history,
+    dyslexia, duplicates, favorites, file_filters, folder_compare, global_search,
+    html_report, i18n, lan_sync, monitor, notifications, permission_log,
+    preferences_io, processes, protection, recycle_bin, release_signing, session_timer,
+    settings, settings_history, sound, startup, storage, theme, tree_browser, updater,
+    usb_scan, utils, version_history,
 )
 from .config import COLORS
 from . import modernui
@@ -502,6 +503,8 @@ class TheGoldenCleanApp(ctk.CTk):
         modernui.set_high_contrast(self.high_contrast)
         desktop_widgets.set_high_contrast(self.high_contrast)
         self.language = settings.get_language()  # français par défaut
+        self.dyslexia_mode = settings.get_dyslexia_mode()
+        self.sound_enabled = settings.get_sound_enabled()
         self.performance_mode = settings.get_performance_mode()
         modernui.set_performance_mode(self.performance_mode)
         desktop_widgets.set_performance_mode(self.performance_mode)
@@ -553,6 +556,9 @@ class TheGoldenCleanApp(ctk.CTk):
         self.selected_folder: str | None = None
         self.cleaning_vars: dict[str, ctk.BooleanVar] = {}
         self.task_size_labels: dict[str, ctk.CTkLabel] = {}
+        self.favorite_task_ids: list[str] = favorites.load(
+            [task.id for task in cleaner.get_tasks()]
+        )
         self.cleaning_running = False
         self.clean_queue: queue.Queue = queue.Queue()
         self.selected_process = None
@@ -599,6 +605,9 @@ class TheGoldenCleanApp(ctk.CTk):
         self.dev_artifact_generation = 0
         self.dev_artifact_busy = False
         self.dev_release_links: dict[str, dict[str, str]] = {}
+        self.release_compare_results: list[dict] = []
+        self.release_compare_generation = 0
+        self.release_compare_busy = False
         self._pending_theme_rebuild = False
         self.assistant_window: ctk.CTkToplevel | None = None
         self.guide_waiting_result = False
@@ -658,6 +667,8 @@ class TheGoldenCleanApp(ctk.CTk):
         # Construction complète hors écran, puis une seule apparition.
         self._build_sidebar()
         self._build_content()
+        if self.dyslexia_mode:
+            dyslexia.apply_to(self, force=True)  # avant la première apparition
         self._apply_kiosk_state()
         self._apply_photo_background()
         self.show_view("monitoring")
@@ -683,6 +694,11 @@ class TheGoldenCleanApp(ctk.CTk):
         if self.photo_background:
             self._apply_photo_background()  # taille réelle connue après affichage
         self.monitor_service.start()
+        self._record_permission(
+            permission_log.EVENT_SERVICE,
+            "Service de monitoring activé",
+            "Collecte locale CPU / RAM / GPU / réseau",
+        )
         self.widget_manager.restore_all()
         self.after(80, self._poll)
         self.after(80, self._animate)
@@ -700,6 +716,32 @@ class TheGoldenCleanApp(ctk.CTk):
         log(f"Auto-nettoyage au démarrage : {utils.format_size(freed)} libérés")
         if self._alive(getattr(self, "freed_chart", None)):
             self.freed_chart.refresh()
+
+    def _record_permission(
+        self,
+        kind: str,
+        action: str,
+        detail: str = "",
+        status: str = permission_log.STATUS_DONE,
+    ) -> None:
+        """Trace un événement réel dans le journal local des permissions."""
+        permission_log.record(kind, action, detail, status)
+        if self.current_view == "tools":
+            self._refresh_permission_ui()
+
+    def _request_admin(self) -> None:
+        """Élévation UAC explicite : journalisée avant l'appel système."""
+        self._record_permission(
+            permission_log.EVENT_UAC,
+            "Élévation UAC demandée",
+            "Bouton ÉLÉVATION ADMIN",
+            permission_log.STATUS_REQUEST,
+        )
+        utils.request_admin()
+
+    def _sound(self, kind: str) -> None:
+        """Son court de fin d'opération, silencieux en mode performance."""
+        sound.play(kind, performance_mode=self.performance_mode)
 
     def _on_root_configure(self, event=None) -> None:
         """Suspend les canvas pendant le resize : aucun saccadé visible.
@@ -871,6 +913,7 @@ class TheGoldenCleanApp(ctk.CTk):
         if self.tree_cancel is not None:
             self.tree_cancel.set()
         _refresh_font_constants()  # mêmes gardes, polices recalculées avant reconstruction
+        dyslexia.clear()  #anciennes références de widgets : styles d'origine oubliés
         # Ne détruire que la coquille : les Toplevel (widgets bureau) sont aussi
         # des enfants de la racine Tk et doivent être restaurés séparément.
         for name in ("sidebar", "content_root"):
@@ -893,6 +936,8 @@ class TheGoldenCleanApp(ctk.CTk):
         self.selected_usb_file = None
         self._build_sidebar()
         self._build_content()
+        if self.dyslexia_mode:
+            dyslexia.apply_to(self, force=True)
         self._apply_kiosk_state()
         self._apply_photo_background()
         self.show_view(self.current_view)
@@ -981,7 +1026,7 @@ class TheGoldenCleanApp(ctk.CTk):
                 bottom, text="ÉLÉVATION ADMIN", font=FONT_SMALL, height=28,
                 anchor=rtl_anchor(),
                 fg_color=COLORS["orange"], hover_color=tint(COLORS["orange"], 0.8),
-                text_color=COLORS["bg"], command=utils.request_admin,
+                text_color=COLORS["bg"], command=self._request_admin,
             ).pack(fill="x", padx=10, pady=(0, 10))
         ctk.CTkCheckBox(
             bottom, text=tr("MODE PERFORMANCE"), variable=self.performance_var,
@@ -1620,6 +1665,47 @@ class TheGoldenCleanApp(ctk.CTk):
                 text_color=COLORS["bg"] if self.high_contrast else COLORS["text"],
             )
 
+    def _refresh_dyslexia_ui(self) -> None:
+        button = getattr(self, "dyslexia_button", None)
+        if self._alive(button):
+            button.configure(
+                text=(
+                    tr("MODE DYSLEXIE : ON  (clic = OFF)")
+                    if self.dyslexia_mode else tr("MODE DYSLEXIE : OFF  (clic = ON)")
+                ),
+                fg_color=COLORS["accent"] if self.dyslexia_mode else COLORS["panel_light"],
+                text_color=COLORS["bg"] if self.dyslexia_mode else COLORS["text"],
+            )
+
+    def _toggle_dyslexia(self) -> None:
+        """Bascule persistance + application en place (jamais de rebuild)."""
+        self.dyslexia_mode = settings.set_dyslexia_mode(not self.dyslexia_mode)
+        dyslexia.apply_to(self, force=self.dyslexia_mode)
+        self._refresh_dyslexia_ui()
+        self._refresh_appearance_buttons()
+        log(
+            f"Mode dyslexie : {'activé' if self.dyslexia_mode else 'désactivé'} "
+            "(sans reconstruction de l'interface)."
+        )
+
+    def _refresh_sound_ui(self) -> None:
+        button = getattr(self, "sound_button", None)
+        if self._alive(button):
+            button.configure(
+                text=(
+                    tr("SONS DISCRETS : ON  (clic = OFF)")
+                    if self.sound_enabled else tr("SONS DISCRETS : OFF  (clic = ON)")
+                ),
+                fg_color=COLORS["accent"] if self.sound_enabled else COLORS["panel_light"],
+                text_color=COLORS["bg"] if self.sound_enabled else COLORS["text"],
+            )
+
+    def _toggle_sound(self) -> None:
+        """Active ou coupe les sons discrets, immédiatement et sans rebuild."""
+        self.sound_enabled = settings.set_sound_enabled(not self.sound_enabled)
+        self._refresh_sound_ui()
+        log(f"Sons discrets : {'activés' if self.sound_enabled else 'désactivés'}.")
+
     def _toggle_language(self, lang: str) -> None:
         """Bascule FR/AR avec la même garde que les changements visuels."""
         if not self._guard_visual_change():
@@ -1979,6 +2065,11 @@ class TheGoldenCleanApp(ctk.CTk):
         self._refresh_session_timer_ui()
         self._refresh_session_ui()
         log(f"Minuteur de session : {'activé' if enabled else 'désactivé'} (aucune action auto).")
+        self._record_permission(
+            permission_log.EVENT_SERVICE,
+            f"Minuteur de session {'activé' if enabled else 'désactivé'}",
+            "Service interne local, aucune action automatique",
+        )
 
     def _set_session_minutes(self, choice) -> None:
         raw = str(choice or "").strip()
@@ -2134,9 +2225,17 @@ class TheGoldenCleanApp(ctk.CTk):
             server.start()
         except (ValueError, OSError) as exc:
             log(f"LAN : démarrage impossible ({exc})", "WARNING")
+            self._record_permission(
+                permission_log.EVENT_LAN, "Serveur LAN local demandé",
+                str(exc)[:200], permission_log.STATUS_UNAVAILABLE,
+            )
             messagebox.showerror("LAN", f"Démarrage impossible :\n{exc}", parent=self)
             return
         self.lan_server = server
+        self._record_permission(
+            permission_log.EVENT_LAN, "Serveur LAN local activé",
+            f"{server.host}:{server.port} (jeton non journalisé)",
+        )
         self._refresh_lan_ui()
         messagebox.showinfo(
             "Serveur LAN local",
@@ -2176,14 +2275,21 @@ class TheGoldenCleanApp(ctk.CTk):
         self.kiosk_mode = settings.get_kiosk_mode()
         self.low_ink = settings.get_low_ink()
         self.performance_mode = settings.get_performance_mode()
+        self.high_contrast = settings.get_high_contrast()
+        self.dyslexia_mode = settings.get_dyslexia_mode()
+        self.sound_enabled = settings.get_sound_enabled()
+        self.language = settings.get_language()
         self.low_ink_var.set(self.low_ink)
         self.performance_var.set(self.performance_mode)
         modernui.set_low_ink(self.low_ink)
         modernui.set_performance_mode(self.performance_mode)
+        modernui.set_high_contrast(self.high_contrast)
         desktop_widgets.set_low_ink(self.low_ink)
         desktop_widgets.set_performance_mode(self.performance_mode)
+        desktop_widgets.set_high_contrast(self.high_contrast)
         _refresh_font_constants()
         theme.apply_theme()  # reconstruction différée avec les mêmes gardes
+        i18n.set_language(self.language)  # évite un libellé figé après un pull LAN
         self._refresh_kiosk_ui()
 
     def _lan_pull(self) -> None:
@@ -2191,6 +2297,10 @@ class TheGoldenCleanApp(ctk.CTk):
         if peer is None:
             return
         host, port, token = peer
+        self._record_permission(
+            permission_log.EVENT_LAN, "Demande d'accès LAN (pull)",
+            f"{host}:{port}", permission_log.STATUS_REQUEST,
+        )
         try:
             data = lan_sync.pull(host, port, token)
         except Exception as exc:
@@ -2251,7 +2361,15 @@ class TheGoldenCleanApp(ctk.CTk):
             parent=self,
         ):
             log("LAN : push annulé par l'utilisateur.")
+            self._record_permission(
+                permission_log.EVENT_LAN, "Envoi LAN refusé",
+                f"{host}:{port}", permission_log.STATUS_REFUSED,
+            )
             return
+        self._record_permission(
+            permission_log.EVENT_LAN, "Envoi LAN autorisé (push)",
+            f"{host}:{port}", permission_log.STATUS_DONE,
+        )
         try:
             lan_sync.push(host, port, token, payload)
         except Exception as exc:
@@ -2318,6 +2436,12 @@ class TheGoldenCleanApp(ctk.CTk):
                 parent=self,
             ):
                 log("Import préférences refusé : signature non confirmée.")
+                self._record_permission(
+                    permission_log.EVENT_IMPORT,
+                    "Import non signé refusé",
+                    f"{Path(source).name} · {reason[:120]}",
+                    permission_log.STATUS_REFUSED,
+                )
                 return
         if not messagebox.askyesno(
             "Importer les préférences",
@@ -2333,6 +2457,12 @@ class TheGoldenCleanApp(ctk.CTk):
             result = preferences_io.import_preferences(
                 source, allow_unsigned=not signed_ok
             )
+            if not signed_ok:
+                self._record_permission(
+                    permission_log.EVENT_IMPORT,
+                    "Import non signé accepté",
+                    f"{Path(source).name} · {reason[:120]}",
+                )
         except Exception as exc:
             log(f"Import préférences échoué : {exc}", "WARNING")
             messagebox.showerror("Import", f"Import impossible :\n{exc}", parent=self)
@@ -2345,6 +2475,8 @@ class TheGoldenCleanApp(ctk.CTk):
         self.performance_mode = settings.get_performance_mode()
         self.performance_var.set(self.performance_mode)
         self.high_contrast = settings.get_high_contrast()
+        self.dyslexia_mode = settings.get_dyslexia_mode()
+        self.sound_enabled = settings.get_sound_enabled()
         self.font_scale = settings.get_font_scale()
         self.custom_colors = settings.get_custom_colors()
         self.kiosk_mode = settings.get_kiosk_mode()
@@ -2358,6 +2490,7 @@ class TheGoldenCleanApp(ctk.CTk):
         desktop_widgets.set_low_ink(self.low_ink)
         desktop_widgets.set_performance_mode(self.performance_mode)
         desktop_widgets.set_high_contrast(self.high_contrast)
+        self.favorite_task_ids = favorites.load([task.id for task in cleaner.get_tasks()])
         theme.apply_theme()  # reconstruction différée avec les mêmes gardes
         i18n.set_language(self.language)  # reconstruit aussi les libellés traduits
         messagebox.showinfo(
@@ -2869,7 +3002,7 @@ class TheGoldenCleanApp(ctk.CTk):
             border_width=1, border_color=COLORS["border"],
         )
         left.grid(row=0, column=0, sticky="nsew")
-        left.grid_rowconfigure(1, weight=1)
+        left.grid_rowconfigure(2, weight=1)
         controls = ctk.CTkFrame(left, fg_color="transparent")
         controls.grid(row=0, column=0, sticky="ew", padx=14, pady=12)
         ctk.CTkButton(
@@ -2895,8 +3028,31 @@ class TheGoldenCleanApp(ctk.CTk):
             command=self._quick_full_clean,
         ).pack(side="right")
 
+        # 5.7.0 — favoris : deux actions limitées aux seules tâches étoilées.
+        favorite_bar = ctk.CTkFrame(left, fg_color="transparent")
+        favorite_bar.grid(row=1, column=0, sticky="ew", padx=14, pady=(0, 6))
+        ctk.CTkLabel(
+            favorite_bar, text=tr("FAVORIS"), font=FONT_H3,
+            text_color=COLORS["accent"], anchor=rtl_anchor(),
+        ).pack(side="left", padx=(0, 8))
+        for label, selected in (
+            (tr("TOUT COCHER (FAVORIS)"), True),
+            (tr("TOUT DÉCOCHER (FAVORIS)"), False),
+        ):
+            ctk.CTkButton(
+                favorite_bar, text=label, height=26, font=FONT_SMALL,
+                fg_color=COLORS["panel_light"], hover_color=COLORS["border"],
+                text_color=COLORS["text"], anchor=rtl_anchor(),
+                command=lambda value=selected: self._select_favorites(value),
+            ).pack(side="left", padx=(0, 6))
+        self.favorite_count_label = ctk.CTkLabel(
+            favorite_bar, text="", font=FONT_SMALL,
+            text_color=COLORS["text_muted"], anchor="e",
+        )
+        self.favorite_count_label.pack(side="right")
+
         self.task_list = ctk.CTkScrollableFrame(left, fg_color="transparent")
-        self.task_list.grid(row=1, column=0, sticky="nsew", padx=8, pady=(0, 10))
+        self.task_list.grid(row=2, column=0, sticky="nsew", padx=8, pady=(0, 10))
 
         right = ctk.CTkFrame(
             parent, fg_color=COLORS["panel"], corner_radius=14,
@@ -2991,51 +3147,117 @@ class TheGoldenCleanApp(ctk.CTk):
         self._refresh_profiles()
 
     def _populate_tasks(self) -> None:
+        """Affiche les favoris en haut, puis toutes les tâches (étoile incluse)."""
         for child in list(self.task_list.winfo_children()):
             child.destroy()
         self.cleaning_vars.clear()
         self.task_size_labels.clear()
-        for task in cleaner.get_tasks():
-            row = ctk.CTkFrame(
-                self.task_list, fg_color=COLORS["panel_light"], corner_radius=10
-            )
-            row.pack(fill="x", padx=4, pady=3)
+        tasks = cleaner.get_tasks()
+        known_ids = [task.id for task in tasks]
+        self.favorite_task_ids = favorites.load(known_ids)
+        label = getattr(self, "favorite_count_label", None)
+        if self._alive(label):
+            label.configure(text=f"{len(self.favorite_task_ids)} favori(s)")
+        if self.favorite_task_ids:
+            section = ctk.CTkFrame(self.task_list, fg_color="transparent")
+            section.pack(fill="x", padx=4, pady=(2, 4))
+            ctk.CTkLabel(
+                section, text="★  " + tr("FAVORIS"), font=FONT_H3,
+                text_color=COLORS["accent"], anchor="w",
+            ).pack(anchor="w", padx=6)
+            for task in tasks:
+                if task.id in self.favorite_task_ids:
+                    self._build_task_row(section, task, show_size=False)
+            ctk.CTkLabel(
+                self.task_list, text="TOUTES LES TÂCHES", font=FONT_SMALL,
+                text_color=COLORS["text_muted"], anchor="w",
+            ).pack(fill="x", padx=10, pady=(6, 2))
+        for task in tasks:
+            self._build_task_row(self.task_list, task, show_size=True)
+
+    def _build_task_row(self, container, task, show_size: bool) -> None:
+        """Une ligne de tâche : étoile, case à cocher, libellés réels."""
+        favorite = task.id in self.favorite_task_ids
+        row = ctk.CTkFrame(
+            container, fg_color=COLORS["panel_light"], corner_radius=10
+        )
+        row.pack(fill="x", padx=4, pady=3)
+        variable = self.cleaning_vars.get(task.id)
+        if variable is None:
             variable = ctk.BooleanVar(value=task.enabled_by_default)
             self.cleaning_vars[task.id] = variable
-            top = ctk.CTkFrame(row, fg_color="transparent")
-            top.pack(fill="x", padx=10, pady=(8, 0))
-            ctk.CTkCheckBox(
-                top, text="", variable=variable, width=22,
-                checkbox_width=18, checkbox_height=18,
-                fg_color=COLORS["accent"], hover_color=tint(COLORS["accent"], 0.7),
-            ).pack(side="left")
-            color = COLORS[CATEGORY_ROLES.get(task.category, "accent")]
+        top = ctk.CTkFrame(row, fg_color="transparent")
+        top.pack(fill="x", padx=10, pady=(8, 0))
+        star = ctk.CTkButton(
+            top, text="★" if favorite else "☆", width=26, height=22,
+            font=FONT_SMALL, fg_color="transparent", hover_color=COLORS["border"],
+            text_color=COLORS["accent"] if favorite else COLORS["text_muted"],
+            command=lambda task_id=task.id: self._toggle_favorite(task_id),
+        )
+        star.pack(side="left", padx=(0, 2))
+        attach_tooltip(
+            star,
+            "Ajouter ou retirer cette tâche des favoris (whitelist inchangée).",
+        )
+        ctk.CTkCheckBox(
+            top, text="", variable=variable, width=22,
+            checkbox_width=18, checkbox_height=18,
+            fg_color=COLORS["accent"], hover_color=tint(COLORS["accent"], 0.7),
+        ).pack(side="left")
+        ctk.CTkLabel(
+            top, text=task.name, font=FONT_BODY,
+            text_color=COLORS["text"], anchor="w",
+        ).pack(side="left", padx=(6, 0))
+        badge = "ADMIN" if task.requires_admin else ("OPT." if task.caution else "")
+        if badge:
             ctk.CTkLabel(
-                top, text=task.name, font=FONT_BODY,
-                text_color=COLORS["text"], anchor="w",
-            ).pack(side="left", padx=(6, 0))
-            badge = "ADMIN" if task.requires_admin else ("OPT." if task.caution else "")
-            if badge:
-                ctk.CTkLabel(
-                    top, text=badge, font=FONT_SMALL,
-                    text_color=COLORS["orange"] if task.caution else COLORS["info"],
-                ).pack(side="right")
-            ctk.CTkLabel(
-                row, text=task.description, font=FONT_SMALL,
-                text_color=COLORS["text_muted"], anchor="w", justify="left",
-            ).pack(fill="x", padx=36, pady=(1, 0))
+                top, text=badge, font=FONT_SMALL,
+                text_color=COLORS["orange"] if task.caution else COLORS["info"],
+            ).pack(side="right")
+        ctk.CTkLabel(
+            row, text=task.description, font=FONT_SMALL,
+            text_color=COLORS["text_muted"], anchor="w", justify="left",
+        ).pack(fill="x", padx=62, pady=(1, 0))
+        if show_size:
             size_label = ctk.CTkLabel(
                 row, text=task.category, font=FONT_SMALL,
-                text_color=color, anchor="w",
+                text_color=COLORS[CATEGORY_ROLES.get(task.category, "accent")], anchor="w",
             )
-            size_label.pack(fill="x", padx=36, pady=(1, 8))
+            size_label.pack(fill="x", padx=62, pady=(1, 8))
             self.task_size_labels[task.id] = size_label
+
+    def _toggle_favorite(self, task_id: str) -> None:
+        """Persiste l'étoile sans modifier la tâche, la whitelist ou la protection."""
+        known_ids = [task.id for task in cleaner.get_tasks()]
+        added = favorites.toggle(task_id, known_ids)
+        self.favorite_task_ids = favorites.load(known_ids)
+        log(f"Favori de nettoyage {'ajouté' if added else 'retiré'} : {task_id}")
+        self._populate_tasks()
+
+    def _select_favorites(self, selected: bool) -> None:
+        """Coche ou décoche UNIQUEMENT les tâches favorites."""
+        known_ids = [task.id for task in cleaner.get_tasks()]
+        self.favorite_task_ids = favorites.load(known_ids)
+        for task_id in self.favorite_task_ids:
+            variable = self.cleaning_vars.get(task_id)
+            if variable is not None:
+                variable.set(selected)
+        status = getattr(self, "clean_status", None)
+        if self._alive(status):
+            status.configure(
+                text=(
+                    f"{len(self.favorite_task_ids)} favori(s) coché(s)."
+                    if selected else "Favoris décochés."
+                )
+            )
 
     def _select_tasks(self, default_only: bool = False, none: bool = False) -> None:
         for task in cleaner.get_tasks():
-            self.cleaning_vars[task.id].set(
-                False if none else (task.enabled_by_default if default_only else True)
-            )
+            variable = self.cleaning_vars.get(task.id)
+            if variable is not None:
+                variable.set(
+                    False if none else (task.enabled_by_default if default_only else True)
+                )
 
     # ------------------------------------------------------------------
     # Profils personnalisés : sélection uniquement, jamais d'exécution auto.
@@ -3233,6 +3455,7 @@ class TheGoldenCleanApp(ctk.CTk):
             if label is not None:
                 label.configure(text=f"{task_id}  ·  {utils.format_size(size)}")
         self.clean_status.configure(text="ESTIMATION TERMINÉE.")
+        self._sound(sound.SOUND_SCAN)
 
     def _clean_selected(self) -> None:
         if self.cleaning_running:
@@ -3319,6 +3542,7 @@ class TheGoldenCleanApp(ctk.CTk):
             self._refresh_statistics()
         if self.guide_waiting_result:
             self._guide_show_results(results, freed, deleted, skipped)
+        self._sound(sound.SOUND_CLEAN)
         self._flush_pending_rebuild()
 
     # ==================================================================
@@ -4033,6 +4257,10 @@ class TheGoldenCleanApp(ctk.CTk):
         else:
             self.usb_status.configure(text=tr("Aucun lecteur amovible détecté"))
         log(f"Détection USB : {len(drives)} lecteur(s) amovible(s).")
+        self._record_permission(
+            permission_log.EVENT_USB, "Énumération USB (lecture seule)",
+            f"{len(drives)} lecteur(s) amovible(s)",
+        )
 
     def _start_usb_scan(self) -> None:
         if not self._guard_visual_change():
@@ -4047,6 +4275,11 @@ class TheGoldenCleanApp(ctk.CTk):
             )
             return
         extensions = self._usb_extensions()
+        self._record_permission(
+            permission_log.EVENT_USB, "Accès USB demandé (lecture seule)",
+            f"{mount} · {len(extensions)} extension(s)",
+            permission_log.STATUS_REQUEST,
+        )
         ok, message = self.usb_scanner.start_scan(
             mount, extensions=extensions,
             folders=self.usb_whitelist.get("folders"),
@@ -5123,7 +5356,7 @@ class TheGoldenCleanApp(ctk.CTk):
             scroll, fg_color=COLORS["panel"], corner_radius=20,
             border_width=1, border_color=COLORS["border"],
         )
-        sh_card.pack(fill="x", padx=24, pady=(12, 24))
+        sh_card.pack(fill="x", padx=24, pady=(12, 12))
         sh_card.grid_columnconfigure((0, 1, 2, 3), weight=1)
         ctk.CTkLabel(
             sh_card, text=tr("HISTORIQUE DES RÉGLAGES"), font=FONT_H2,
@@ -5211,6 +5444,119 @@ class TheGoldenCleanApp(ctk.CTk):
             row=6, column=0, columnspan=4, sticky="ew", padx=10, pady=(0, 16)
         )
         self._refresh_settings_history_ui()
+
+        # --------------------------------------------------------------
+        # 5.7.0 — journal local des permissions : événements réels uniquement.
+        # --------------------------------------------------------------
+        perm_card = ctk.CTkFrame(
+            scroll, fg_color=COLORS["panel"], corner_radius=20,
+            border_width=1, border_color=COLORS["border"],
+        )
+        perm_card.pack(fill="x", padx=24, pady=(0, 24))
+        perm_card.grid_columnconfigure(0, weight=1)
+        ctk.CTkLabel(
+            perm_card, text=tr("JOURNAL DES PERMISSIONS"), font=FONT_H2,
+            text_color=COLORS["text"], anchor=rtl_anchor(), justify=rtl_justify(),
+        ).grid(row=0, column=0, sticky="w", padx=20, pady=(16, 4))
+        ctk.CTkLabel(
+            perm_card,
+            text=(
+                "Horodatage ISO, type, action, statut et détail. Élévations UAC, accès "
+                "USB/LAN, notifications, imports non signés et services internes. "
+                "Aucune télémétrie : fichier local, export manuel seulement."
+            ),
+            font=FONT_SMALL, text_color=COLORS["text_muted"],
+            anchor=rtl_anchor(), justify=rtl_justify(), wraplength=820,
+        ).grid(row=1, column=0, sticky="w", padx=20, pady=(0, 10))
+        perm_actions = ctk.CTkFrame(perm_card, fg_color="transparent")
+        perm_actions.grid(row=2, column=0, sticky="ew", padx=20, pady=(0, 8))
+        ctk.CTkButton(
+            perm_actions, text=tr("ACTUALISER"), font=FONT_SMALL, height=30,
+            fg_color=COLORS["accent"], hover_color=COLORS["accent_hover"],
+            text_color=COLORS["bg"], anchor=rtl_anchor(),
+            command=self._refresh_permission_ui,
+        ).pack(side="left", padx=(0, 8))
+        for kind, label in (
+            ("txt", tr("EXPORTER TXT")), ("json", tr("EXPORTER JSON")),
+            ("csv", tr("EXPORTER CSV")),
+        ):
+            ctk.CTkButton(
+                perm_actions, text=label, font=FONT_SMALL, height=30,
+                fg_color=COLORS["panel_light"], border_width=1,
+                border_color=COLORS["border"], text_color=COLORS["text"],
+                anchor=rtl_anchor(),
+                command=lambda value=kind: self._export_permission_log(value),
+            ).pack(side="left", padx=(0, 8))
+        self.permission_status = ctk.CTkLabel(
+            perm_card, text="", font=FONT_SMALL,
+            text_color=COLORS["text_muted"], anchor=rtl_anchor(), justify=rtl_justify(),
+        )
+        self.permission_status.grid(row=3, column=0, sticky="ew", padx=20, pady=(0, 6))
+        self.permission_list = ModernList(
+            perm_card,
+            columns=[
+                {"key": "timestamp", "label": "HORODATAGE", "width": 150, "font": FONT_SMALL},
+                {"key": "type", "label": "TYPE", "width": 120, "font": FONT_SMALL},
+                {"key": "action", "label": "ACTION", "width": 190, "font": FONT_SMALL},
+                {"key": "status", "label": "STATUT", "width": 100, "font": FONT_SMALL},
+                {"key": "detail", "label": "DÉTAIL", "font": FONT_SMALL},
+            ],
+            row_height=30, height=180,
+        )
+        self.permission_list.grid(
+            row=4, column=0, sticky="ew", padx=10, pady=(0, 16)
+        )
+        self._refresh_permission_ui()
+
+    def _refresh_permission_ui(self) -> None:
+        """Recharge le journal local sans rien inventer ni rien envoyer."""
+        listing = getattr(self, "permission_list", None)
+        if not self._alive(listing):
+            return
+        entries = list(reversed(permission_log.load()))
+        listing.set_rows(entries)
+        status = getattr(self, "permission_status", None)
+        if self._alive(status):
+            status.configure(
+                text=(
+                    f"{len(entries)} événement(s) réel(s) — "
+                    "%APPDATA%\\The Golden Clean\\permission_history.json"
+                    if entries else "Aucun événement enregistré pour le moment."
+                )
+            )
+
+    def _export_permission_log(self, kind: str) -> None:
+        """Export manuel TXT / JSON / CSV du journal local."""
+        kind = kind if kind in ("txt", "json", "csv") else "txt"
+        suffix, filetypes = {
+            "txt": (".txt", (("Fichiers texte", "*.txt"),)),
+            "json": (".json", (("Fichiers JSON", "*.json"),)),
+            "csv": (".csv", (("Fichiers CSV", "*.csv"),)),
+        }.get(kind, (".txt", (("Fichiers texte", "*.txt"),)))
+        target = filedialog.asksaveasfilename(
+            parent=self, title="Exporter le journal des permissions",
+            defaultextension=suffix, initialfile=f"permission_history{suffix}",
+            filetypes=filetypes,
+        )
+        if not target:
+            return
+        try:
+            entries = permission_log.load()
+            content = {
+                "txt": permission_log.export_text,
+                "json": permission_log.export_json,
+                "csv": permission_log.export_csv,
+            }[kind](entries)
+            temporary = Path(str(target) + ".tmp")
+            temporary.write_text(content, encoding="utf-8", newline="")
+            temporary.replace(target)
+            log(f"Journal permissions exporté ({kind}) : {target}")
+            status = getattr(self, "permission_status", None)
+            if self._alive(status):
+                status.configure(text=f"Export {kind.upper()} terminé : {target}")
+        except Exception as exc:
+            log(f"Export journal permissions impossible : {exc}", "WARNING")
+            messagebox.showerror("Export", f"Export impossible :\n{exc}", parent=self)
 
     def _refresh_history(self) -> None:
         """Recharge l'historique dans la zone en lecture seule."""
@@ -5979,21 +6325,15 @@ class TheGoldenCleanApp(ctk.CTk):
             if now - self._dup_progress_last < 0.12:
                 return
             self._dup_progress_last = now
-            def apply_progress(d=done, t=total, m=message) -> None:
-                try:
-                    if self._alive(getattr(self, "duplicate_progress", None)):
-                        self.duplicate_progress.set(min(1.0, max(0.0, d / max(1, t))))
-                    if self._alive(getattr(self, "duplicate_status", None)):
-                        self.duplicate_status.configure(
-                            text=f"{m} — {d}/{t} (annulable)"
-                        )
-                except Exception as exc:
-                    log(f"Scan doublons : progression ignorée ({exc})", "WARNING")
-
-            try:
-                self.after(0, apply_progress)
-            except Exception as exc:
-                log(f"Scan doublons : after ignoré ({exc})", "WARNING")
+            self.after(
+                0,
+                lambda: (
+                    self.duplicate_progress.set(min(1.0, max(0.0, done / max(1, total)))),
+                    self.duplicate_status.configure(
+                        text=f"{message} — {done}/{total} (annulable)"
+                    ),
+                ),
+            )
 
         try:
             if mode == "fuzzy":
@@ -6006,22 +6346,14 @@ class TheGoldenCleanApp(ctk.CTk):
                     cancel_event=event, progress=progress,
                 )
             else:
-                groups = duplicates.scan_duplicates(
-                    max_groups=40, cancel_event=event, progress=progress
-                )
+                groups = duplicates.scan_duplicates(max_groups=40, cancel_event=event)
             error = None
         except Exception as exc:
             groups, error = [], str(exc)
             log(f"Scan doublons : erreur ({exc})", "WARNING")
-        try:
-            self.after(
-                0,
-                lambda g=groups, e=error, c=event.is_set(), m=mode: (
-                    self._finish_duplicate_scan(g, e, c, m)
-                ),
-            )
-        except Exception as exc:
-            log(f"Scan doublons : fin ignorée ({exc})", "WARNING")
+        self.after(
+            0, lambda: self._finish_duplicate_scan(groups, error, event.is_set(), mode)
+        )
 
     def _duplicate_progress(self, done: int, total: int, message: str) -> None:
         if self._alive(getattr(self, "duplicate_progress", None)):
@@ -6078,6 +6410,7 @@ class TheGoldenCleanApp(ctk.CTk):
                     "Aucune case cochée automatiquement."
                 )
             )
+            self._sound(sound.SOUND_SCAN)
 
     def _render_duplicate_rows(self) -> None:
         # Les filtres ne recalculent rien : ils ne font que masquer des groupes
@@ -7225,6 +7558,13 @@ class TheGoldenCleanApp(ctk.CTk):
             command=self._view_update_release,
         )
         self.update_release_button.pack(side="left")
+        ctk.CTkButton(
+            history_row, text=tr("COMPARER LES VERSIONS"), height=36, width=200,
+            font=FONT_SMALL, corner_radius=10,
+            fg_color=tint(COLORS["green"], 0.18), border_width=1,
+            border_color=tint(COLORS["green"], 0.45), text_color=COLORS["green"],
+            command=self._show_release_compare,
+        ).pack(side="left")
         self._refresh_photo_ui()
         self._refresh_update_history()
 
@@ -7421,6 +7761,60 @@ class TheGoldenCleanApp(ctk.CTk):
             justify=rtl_justify(), anchor=rtl_anchor(),
         ).pack(pady=(0, 12))
 
+        # 5.7.0 — mode dyslexie : appliqué en place, sans rebuild ni décalage.
+        self.dyslexia_button = ctk.CTkButton(
+            card, text="", height=36, width=260, font=FONT_BODY,
+            anchor=rtl_anchor(), corner_radius=10,
+            command=self._toggle_dyslexia,
+        )
+        self.dyslexia_button.pack(pady=(0, 4))
+        self._refresh_dyslexia_ui()
+        attach_tooltip(
+            self.dyslexia_button,
+            "Police lisible et espacement généreux, sans reconstruction de l'interface.",
+        )
+        ctk.CTkLabel(
+            card,
+            text=(
+                "Mode dyslexie : police lisible (Consolas / Segoe UI selon disponibilité) "
+                "et lignes espacées dans les zones de texte à hauteur fixe, contraste doux "
+                "sur l'ensemble des libellés. Aucun déplacement de widgets, aucun rebuild "
+                "après affichage ; les 4 thèmes, le contraste élevé et l'arabe restent inchangés."
+            ),
+            font=FONT_SMALL, text_color=COLORS["text_muted"], wraplength=680,
+            justify=rtl_justify(), anchor=rtl_anchor(),
+        ).pack(pady=(0, 8))
+        self.dyslexia_preview = ctk.CTkTextbox(
+            card, height=88, font=FONT_SMALL, wrap="word",
+            fg_color=COLORS["bg"], text_color=COLORS["text"],
+            border_width=1, border_color=COLORS["border"], corner_radius=10,
+        )
+        self.dyslexia_preview.pack(fill="x", padx=20, pady=(0, 12))
+        self.dyslexia_preview.insert(
+            "1.0",
+            "Zone de lecture — active le mode dyslexie pour lire les notes, "
+            "journaux et rapports avec une police espacée et un contraste doux. "
+            "Aucune donnée n'est envoyée ni simulée ici.",
+        )
+        self.dyslexia_preview.configure(state="disabled")
+
+        self.sound_button = ctk.CTkButton(
+            card, text="", height=36, width=260, font=FONT_BODY,
+            anchor=rtl_anchor(), corner_radius=10,
+            command=self._toggle_sound,
+        )
+        self.sound_button.pack(pady=(0, 4))
+        self._refresh_sound_ui()
+        ctk.CTkLabel(
+            card,
+            text=(
+                "Sons courts de fin de scan, de nettoyage et de mise à jour (winsound). "
+                "Désactivables à tout moment ; muets en mode performance."
+            ),
+            font=FONT_SMALL, text_color=COLORS["text_muted"], wraplength=680,
+            justify=rtl_justify(), anchor=rtl_anchor(),
+        ).pack(pady=(0, 12))
+
         ctk.CTkLabel(
             card, text=tr("LANGUE"), font=FONT_H3, text_color=COLORS["text"]
         ).pack(pady=(4, 6))
@@ -7516,6 +7910,108 @@ class TheGoldenCleanApp(ctk.CTk):
             card, text="FLUIDE. PROPRE. SÉCURISÉ.  —  YOUSSEF",
             font=FONT_MONO, text_color=COLORS["accent"],
         ).pack(pady=(16, 24))
+
+    def _show_release_compare(self) -> None:
+        """Raccourci À propos → Console Dev, écran de comparaison des releases."""
+        self.show_view("dev")
+        self._refresh_release_compare()
+
+    def _refresh_release_compare(self) -> None:
+        """Récupère les deux dernières releases en arrière-plan (jamais sur la UI)."""
+        if self.release_compare_busy:
+            return
+        self.release_compare_busy = True
+        self.release_compare_generation += 1
+        generation = self.release_compare_generation
+        status = getattr(self, "release_compare_status", None)
+        if self._alive(status):
+            status.configure(text="Lecture de l'API GitHub en cours…")
+        button = getattr(self, "release_compare_button", None)
+        if self._alive(button):
+            button.configure(state="disabled")
+
+        def worker() -> None:
+            try:
+                releases = updater.fetch_recent_releases()
+            except Exception as exc:
+                log(f"Comparateur : échec ({exc})", "WARNING")
+                releases = []
+            try:
+                self.after(
+                    0, lambda: self._finish_release_compare(releases, generation)
+                )
+            except Exception:
+                pass
+
+        threading.Thread(target=worker, daemon=True, name="tgc-release-compare").start()
+
+    def _release_compare_text(self, release: dict | None) -> str:
+        """Texte factuel d'une release ; '' partout là où GitHub n'a rien fourni."""
+        if not release:
+            return "Aucune release récupérée."
+        size = int(release.get("size") or 0)
+        sha = str(release.get("sha256") or "")
+        lines = [
+            f"TAG      : {release.get('tag', '')}",
+            f"DATE     : {release.get('date', '') or 'non fournie'}",
+            f"TAILLE   : {utils.format_size(size) if size else 'non fournie'}",
+            f"SHA-256  : {sha or 'non fournie'}",
+            f"ASSET    : {release.get('name', '') or 'non fourni'}",
+            f"LIEN     : {release.get('download_url', '') or 'non fourni'}",
+            "",
+            "NOTES",
+            str(release.get("notes") or "").strip() or "aucune note fournie",
+        ]
+        return "\n".join(lines)
+
+    def _finish_release_compare(self, releases: list[dict], generation: int) -> None:
+        """Affiche uniquement les données réellement reçues, ou un état vide."""
+        if generation != self.release_compare_generation:
+            return
+        self.release_compare_busy = False
+        self.release_compare_results = list(releases or [])
+        button = getattr(self, "release_compare_button", None)
+        if self._alive(button):
+            button.configure(state="normal")
+        status = getattr(self, "release_compare_status", None)
+        if self._alive(status):
+            status.configure(
+                text=(
+                    f"{len(releases)} release(s) stable(s) lue(s) sur GitHub."
+                    if releases else "Réseau indisponible ou aucune release stable : écran vide."
+                )
+            )
+        boxes = getattr(self, "release_compare_boxes", {})
+        for index in range(config.MAX_RELEASE_COMPARE):
+            box = boxes.get(index)
+            if not self._alive(box):
+                continue
+            box.configure(state="normal")
+            box.delete("1.0", "end")
+            box.insert(
+                "1.0",
+                self._release_compare_text(
+                    releases[index] if index < len(releases) else None
+                ),
+            )
+            box.configure(state="disabled")
+            link = getattr(self, "release_compare_links", {}).get(index)
+            if self._alive(link):
+                link.configure(state=(
+                    "normal" if index < len(releases)
+                    and str(releases[index].get("download_url") or "") else "disabled"
+                ))
+
+    def _open_release_link(self, index: int) -> None:
+        """Ouvre le lien direct réel fourni par GitHub (jamais une URL inventée)."""
+        if index >= len(self.release_compare_results):
+            return
+        url = str(self.release_compare_results[index].get("download_url") or "")
+        if not url.startswith("https://"):
+            messagebox.showinfo("Comparateur", "Aucun lien direct fourni par GitHub.", parent=self)
+            return
+        webbrowser.open_new_tab(url)
+        log(f"Comparateur : lien direct ouvert pour {self.release_compare_results[index].get('tag', '')}.")
 
     def _open_public_key(self) -> None:
         webbrowser.open_new_tab(config.GPG_PUBLIC_KEY_URL)
@@ -7827,7 +8323,7 @@ class TheGoldenCleanApp(ctk.CTk):
         if not _dev_semver_ok(pc_new) or not _dev_semver_ok(android_new):
             messagebox.showerror(
                 "Versions",
-                "Utilise une version stable au format X.Y.Z (ex. 5.6.0).\n"
+                "Utilise une version stable au format X.Y.Z (ex. 5.7.0).\n"
                 "Aucun suffixe bêta / rc n'est accepté.",
                 parent=self,
             )
@@ -8238,7 +8734,7 @@ class TheGoldenCleanApp(ctk.CTk):
         ).pack(side="left")
         ctk.CTkEntry(
             version_row, textvariable=self.dev_pc_next_var, width=110, height=34,
-            font=FONT_SMALL, placeholder_text="5.6.0",
+            font=FONT_SMALL, placeholder_text="5.7.0",
         ).pack(side="left", padx=(6, 14))
         ctk.CTkLabel(
             version_row, text="ANDROID", font=FONT_SMALL, text_color=COLORS["text_muted"]
@@ -8389,6 +8885,66 @@ class TheGoldenCleanApp(ctk.CTk):
                 box.configure(state="disabled")
         self._dev_refresh_links()
 
+        # 6) Comparateur de versions : deux releases réelles, côte à côte.
+        releases = card(
+            "COMPARATEUR DE VERSIONS",
+            "Deux dernières releases stables lues via l'API GitHub utilisée par "
+            "l'updater. Tag, date, taille, SHA-256, notes et lien direct. "
+            "Aucune donnée calculée ni inventée ; écran vide si le réseau échoue.",
+        )
+        releases.grid_columnconfigure((0, 1), weight=1)
+        compare_row = ctk.CTkFrame(releases, fg_color="transparent")
+        compare_row.grid(row=2, column=0, columnspan=2, sticky="ew", padx=18, pady=(0, 8))
+        self.release_compare_button = ctk.CTkButton(
+            compare_row, text=tr("COMPARER LES VERSIONS"), height=34, font=FONT_SMALL,
+            fg_color=COLORS["accent"], hover_color=COLORS["accent_hover"],
+            text_color=COLORS["bg"], anchor=rtl_anchor(),
+            command=self._refresh_release_compare,
+        )
+        self.release_compare_button.pack(side="left", padx=(0, 10))
+        self.release_compare_status = ctk.CTkLabel(
+            compare_row, text="", font=FONT_SMALL,
+            text_color=COLORS["text_muted"], anchor="w",
+        )
+        self.release_compare_status.pack(side="left")
+        self.release_compare_boxes: dict[int, ctk.CTkTextbox] = {}
+        self.release_compare_links: dict[int, ctk.CTkButton] = {}
+        for index in range(config.MAX_RELEASE_COMPARE):
+            column = 0 if index == 0 else 1
+            frame = ctk.CTkFrame(
+                releases, fg_color=COLORS["bg"], corner_radius=12,
+                border_width=1, border_color=COLORS["border"],
+            )
+            frame.grid(
+                row=3, column=column, sticky="nsew",
+                padx=(18 if column == 0 else 8, 8 if column == 0 else 18),
+                pady=(0, 6),
+            )
+            frame.grid_columnconfigure(0, weight=1)
+            ctk.CTkLabel(
+                frame,
+                text=tr("RELEASE 1" if index == 0 else "RELEASE 2"),
+                font=FONT_H3, text_color=COLORS["accent"], anchor="w",
+            ).grid(row=0, column=0, sticky="w", padx=10, pady=(8, 2))
+            box = ctk.CTkTextbox(
+                frame, height=210, font=FONT_SMALL,
+                fg_color=COLORS["panel"], text_color=COLORS["text"],
+                border_width=1, border_color=COLORS["border"],
+            )
+            box.grid(row=1, column=0, sticky="nsew", padx=8, pady=(0, 6))
+            box.configure(state="disabled")
+            self.release_compare_boxes[index] = box
+            link = ctk.CTkButton(
+                frame, text=tr("OUVRIR LE LIEN DIRECT"), height=30, font=FONT_SMALL,
+                fg_color=COLORS["panel_light"], border_width=1,
+                border_color=COLORS["border"], text_color=COLORS["accent"],
+                state="disabled", anchor=rtl_anchor(),
+                command=lambda value=index: self._open_release_link(value),
+            )
+            link.grid(row=2, column=0, sticky="ew", padx=8, pady=(0, 10))
+            self.release_compare_links[index] = link
+        self._finish_release_compare([], self.release_compare_generation)
+
     def _set_update_button_state(self, busy: bool) -> None:
         button = getattr(self, "update_button", None)
         if self._alive(button):
@@ -8422,6 +8978,7 @@ class TheGoldenCleanApp(ctk.CTk):
         if not release:
             log("Mise à jour : aucune nouvelle version stable disponible.")
             return
+        self._sound(sound.SOUND_UPDATE)
         if self.update_busy:
             log("Mise à jour : opération déjà en cours, ignorée.")
             return
@@ -8482,6 +9039,11 @@ class TheGoldenCleanApp(ctk.CTk):
 
     def _launch_update(self, path: Path, release: dict | None = None) -> None:
         log(f"Mise à jour : installateur prêt ({path}).")
+        self._record_permission(
+            permission_log.EVENT_UAC, "Élévation UAC (mise à jour)",
+            f"{path.name} · version {str((release or {}).get('version', '') or 'inconnue')}",
+            permission_log.STATUS_REQUEST,
+        )
         if updater.launch_installer(path, release):
             log("Mise à jour : installation lancée (UAC), fermeture de l'app.")
             self.after(400, self._close_after_update)

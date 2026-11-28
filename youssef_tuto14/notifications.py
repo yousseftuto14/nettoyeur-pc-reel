@@ -6,6 +6,7 @@ n'est affiché en cas d'échec : seul le journal de l'application est annoté.
 
 from __future__ import annotations
 
+from . import permission_log
 from .utils import log, run_command
 
 _TITLE_LIMIT = 120
@@ -46,6 +47,14 @@ def notify(title: str, message: str) -> bool:
     if not ok:
         # Fallback silencieux : aucune fenêtre d'erreur pour l'utilisateur.
         log(f"Notification indisponible : {' '.join(str(output).split())[:200]}", "WARNING")
+        permission_log.record(
+            permission_log.EVENT_NOTIFICATION, "Notification Windows demandée",
+            str(title)[:_TITLE_LIMIT], permission_log.STATUS_UNAVAILABLE,
+        )
         return False
     log(f"Notification envoyée : {str(title)[:_TITLE_LIMIT]}")
+    permission_log.record(
+        permission_log.EVENT_NOTIFICATION, "Notification Windows envoyée",
+        str(title)[:_TITLE_LIMIT],
+    )
     return True

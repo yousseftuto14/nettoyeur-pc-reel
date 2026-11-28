@@ -230,6 +230,20 @@ TRANSLATIONS: dict[str, str] = {
     "Installer la mise à jour": "تثبيت التحديث",
     "Signature GPG": "توقيع GPG",
     "Aucune image de fond.": "لا توجد صورة خلفية.",
+    # 5.7.0 — favoris, journal des permissions, dyslexie, sons, comparateur
+    "FAVORIS": "المفضلة",
+    "TOUT COCHER (FAVORIS)": "تحديد الكل (المفضلة)",
+    "TOUT DÉCOCHER (FAVORIS)": "إلغاء الكل (المفضلة)",
+    "JOURNAL DES PERMISSIONS": "سجل الأذونات",
+    "MODE DYSLEXIE : ON  (clic = OFF)": "وضع عسر القراءة : تشغيل (انقر للإيقاف)",
+    "MODE DYSLEXIE : OFF  (clic = ON)": "وضع عسر القراءة : إيقاف (انقر للتشغيل)",
+    "SONS DISCRETS : ON  (clic = OFF)": "أصوات هادئة : تشغيل (انقر للإيقاف)",
+    "SONS DISCRETS : OFF  (clic = ON)": "أصوات هادئة : إيقاف (انقر للتشغيل)",
+    "COMPARATEUR DE VERSIONS": "مقارنة الإصدارات",
+    "COMPARER LES VERSIONS": "مقارنة الإصدارات",
+    "RELEASE 1": "الإصدار 1",
+    "RELEASE 2": "الإصدار 2",
+    "OUVRIR LE LIEN DIRECT": "فتح الرابط المباشر",
 }
 
 _LISTENERS: list = []
