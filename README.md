@@ -1,4 +1,4 @@
-# 🛡️ YOUSSEF TUTO14 — YOU2SEF TU TO 14 · BUILD 4.5.0
+# 🛡️ The Golden Clean · BUILD 4.6.0
 
 Application **officielle installable** de monitoring, nettoyage et optimisation Windows.
 Interface "Aurore" (mauve profond / vert menthe / cyan), moteur de télémétrie séparé,
@@ -12,12 +12,12 @@ taille + SHA-256, verrou anti-doublon, notification Windows installer prête.
 ## ⬇️ INSTALLATION
 
 1. Ouvre `C:\Users\youssef\Documents\netoiyage pc\YoussefTuto14`
-2. **Double-clique sur `Installateur Youssef Tuto14.exe`**
+2. **Double-clique sur `Installateur The Golden Clean.exe`**
 3. Accepte l'élévation UAC ( obligatoire pour Program Files )
 4. Clique sur **INSTALLER**
 
 L'installateur :
-- installe dans `C:\Program Files\Youssef Tuto14`,
+- installe dans `C:\Program Files\The Golden Clean`,
 - crée les raccourcis **Bureau** et **menu Démarrer**,
 - ajoute l'entrée dans **Paramètres → Applications** avec *Désinstaller*,
 - embarque son propre `Uninstall.exe` (désinstallation toujours disponible),
@@ -43,7 +43,7 @@ L'installateur :
 | 06 | WIDGETS BUREAU | Création de widgets flottants always-on-top, persistés |
 | 07 | OUTILS | Doublons SHA-256 → Corbeille, export journal TXT/JSON/CSV, historique des versions |
 | 08 | JOURNAL | Traçabilité complète |
-| 09 | À PROPOS | Signature Youssef Tuto14 |
+| 09 | À PROPOS | Signature The Golden Clean |
 
 ## 🧩 Nouveautés du build 4
 
@@ -76,8 +76,8 @@ démarrage réversible, suppression vers la corbeille, journal complet.
 ## 📁 Fichiers
 
 ```
-YoussefTuto14/
-├── Installateur Youssef Tuto14.exe   ← À double-cliquer
+The Golden Clean/
+├── Installateur The Golden Clean.exe ← À double-cliquer
 ├── build.bat                         ← Recompilation complète
 ├── lancer.bat
 ├── installer.py                      ← Program Files + UAC + désinstallation
@@ -94,5 +94,5 @@ YoussefTuto14/
 
 ## 👤 Auteur
 
-**Youssef Tuto14** — *YOU2SEF TU TO 14* · Build 4.1.0
+**The Golden Clean** · Build 4.6.0 — par Youssef
 "Fluide. Propre. Sécurisé."

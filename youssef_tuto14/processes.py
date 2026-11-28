@@ -142,7 +142,7 @@ def get_details(pid: int) -> dict[str, str]:
 def terminate_process(pid: int) -> tuple[bool, str]:
     """Termine un processus non protégé (terminaison douce puis forcée)."""
     if pid == os.getpid():
-        return False, "Impossible de fermer Youssef Tuto14 lui-même."
+        return False, "Impossible de fermer The Golden Clean lui-même."
     try:
         process = psutil.Process(pid)
         name = process.name()

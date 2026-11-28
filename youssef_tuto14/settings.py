@@ -1,4 +1,4 @@
-"""Préférences persistantes de Youssef Tuto14."""
+"""Préférences persistantes de The Golden Clean."""
 
 from __future__ import annotations
 

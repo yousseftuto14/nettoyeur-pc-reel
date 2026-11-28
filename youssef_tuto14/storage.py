@@ -107,7 +107,7 @@ class StorageScanner:
             target=self._scan_worker,
             args=(root_path, min_size_mb),
             daemon=True,
-            name="YT14-Storage",
+            name="TGC-Storage",
         )
         self._thread.start()
         return True, "Scan démarré."

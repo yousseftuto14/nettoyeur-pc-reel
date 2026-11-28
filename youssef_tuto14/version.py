@@ -1,5 +1,5 @@
 """Informations de version (source unique pour l'interface)."""
 
-VERSION = "4.5.0"
-AUTHOR = "Youssef Tuto14"
-APP_TAGLINE = "YOU2SEF TU TO 14"
+VERSION = "4.6.0"
+AUTHOR = "Youssef"
+APP_TAGLINE = "The Golden Clean"

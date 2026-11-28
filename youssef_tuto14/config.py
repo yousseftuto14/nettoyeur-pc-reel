@@ -1,4 +1,4 @@
-"""Configuration globale de Youssef Tuto14.
+"""Configuration globale de The Golden Clean.
 
 Toutes les constantes de l'application sont centralisées ici.
 La philosophie : ne jamais toucher aux fichiers système ni à la sécurité Windows.
@@ -9,21 +9,21 @@ from __future__ import annotations
 import os
 from pathlib import Path
 
-APP_NAME = "Youssef Tuto14"
-APP_TAGLINE = "YOU2SEF TU TO 14"
-VERSION = "4.5.0"
-AUTHOR = "Youssef Tuto14"
+APP_NAME = "The Golden Clean"
+APP_TAGLINE = "The Golden Clean"
+VERSION = "4.6.0"
+AUTHOR = "Youssef"
 
 # Dépôt GitHub hébergeant les Releases de la version PC.
-GITHUB_REPO = "yousseftuto14/YoussefTuto14"
+GITHUB_REPO = "yousseftuto14/the-golden-clean"
 
 # ---------------------------------------------------------------------------
 # Dossiers de travail de l'application (dans %APPDATA%, jamais dans System32)
 # ---------------------------------------------------------------------------
-APP_DATA = Path(os.environ.get("APPDATA", Path.home())) / "Youssef Tuto14"
+APP_DATA = Path(os.environ.get("APPDATA", Path.home())) / "The Golden Clean"
 BACKUP_DIR = APP_DATA / "backups"
 STARTUP_BACKUP_DIR = BACKUP_DIR / "startup"
-LOG_FILE = APP_DATA / "youssef_tuto14.log"
+LOG_FILE = APP_DATA / "the_golden_clean.log"
 STATE_FILE = APP_DATA / "startup_state.json"
 WHITELIST_FILE = APP_DATA / "protected_apps.json"
 WIDGETS_FILE = APP_DATA / "widgets.json"

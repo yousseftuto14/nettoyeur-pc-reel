@@ -1,4 +1,4 @@
-"""Installateur autonome de Youssef Tuto14.
+"""Installateur autonome de The Golden Clean.
 
 Compilé en un seul EXE : il contient l'application (déjà compilée en mode
 onedir pour un démarrage rapide), l'installe dans %LOCALAPPDATA%, crée les
@@ -17,10 +17,10 @@ import ctypes
 import customtkinter as ctk
 import winreg
 
-APP_NAME = "Youssef Tuto14"
-VERSION = "4.5.0"
-PUBLISHER = "Youssef Tuto14 (YOU2SEF TU TO 14)"
-UNINSTALL_KEY = r"Software\Microsoft\Windows\CurrentVersion\Uninstall\YoussefTuto14"
+APP_NAME = "The Golden Clean"
+VERSION = "4.6.0"
+PUBLISHER = "The Golden Clean"
+UNINSTALL_KEY = r"Software\Microsoft\Windows\CurrentVersion\Uninstall\TheGoldenClean"
 
 BG = "#0B0E14"
 PANEL = "#121722"
@@ -58,11 +58,11 @@ def desktop_dir() -> Path:
 def payload_dir() -> Path:
     if getattr(sys, "frozen", False):
         return Path(sys._MEIPASS) / "_app_payload"  # type: ignore[attr-defined]
-    return Path(__file__).parent / "dist" / "YoussefTuto14"
+    return Path(__file__).parent / "dist" / "The Golden Clean"
 
 
 def app_executable() -> Path:
-    return install_dir() / "YoussefTuto14.exe"
+    return install_dir() / "The Golden Clean.exe"
 
 
 def _run_powershell(script: str) -> tuple[bool, str]:
@@ -209,7 +209,7 @@ def launch_app() -> None:
 def stop_running_app() -> None:
     """Ferme l'application avant de remplacer son exécutable (mode --update)."""
     subprocess.run(
-        ["taskkill", "/F", "/IM", "YoussefTuto14.exe"],
+        ["taskkill", "/F", "/IM", "The Golden Clean.exe"],
         capture_output=True,
         text=True,
         timeout=15,
@@ -280,10 +280,10 @@ class InstallerUI(ctk.CTk):
         panel = ctk.CTkFrame(self, fg_color=PANEL, corner_radius=18, border_width=1, border_color=BORDER)
         panel.pack(fill="both", expand=True, padx=24, pady=24)
 
-        ctk.CTkLabel(panel, text="YT", font=("Cascadia Mono", 34, "bold"), text_color=ACCENT).pack(pady=(26, 4))
+        ctk.CTkLabel(panel, text="TGC", font=("Cascadia Mono", 34, "bold"), text_color=ACCENT).pack(pady=(26, 4))
         ctk.CTkLabel(panel, text=APP_NAME, font=("Segoe UI", 22, "bold"), text_color=TEXT).pack()
         ctk.CTkLabel(
-            panel, text="YOU2SEF TU TO 14  •  INSTALLATEUR OFFICIEL",
+            panel, text="The Golden Clean  •  INSTALLATEUR OFFICIEL",
             font=("Cascadia Mono", 10), text_color=ACCENT,
         ).pack(pady=(2, 16))
 

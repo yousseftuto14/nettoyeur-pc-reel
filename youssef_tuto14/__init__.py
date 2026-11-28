@@ -1,4 +1,4 @@
-"""Youssef Tuto14 — utilitaire d'optimisation Windows sûr."""
+"""The Golden Clean — utilitaire d'optimisation Windows sûr."""
 
-__version__ = "4.1.0"
-__author__ = "Youssef Tuto14 (YOU2SEF TU TO 14)"
+__version__ = "4.6.0"
+__author__ = "Youssef"

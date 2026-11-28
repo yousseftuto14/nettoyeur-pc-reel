@@ -1,4 +1,4 @@
-"""Point d'entrée de Youssef Tuto14."""
+"""Point d'entrée de The Golden Clean."""
 
 from youssef_tuto14.app import run
 

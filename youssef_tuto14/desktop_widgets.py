@@ -99,7 +99,7 @@ class WidgetControl(ctk.CTkToplevel):
         frame = ctk.CTkFrame(self, fg_color=COLORS["panel"], corner_radius=10,
                              border_width=1, border_color=COLORS["border"])
         frame.pack(fill="both", expand=True, padx=2, pady=2)
-        ctk.CTkLabel(frame, text="YT14", font=("Cascadia Mono", 9, "bold"),
+        ctk.CTkLabel(frame, text="TGC", font=("Cascadia Mono", 9, "bold"),
                      text_color=COLORS["accent"]).pack(pady=(6, 2))
         for text, command, color in (
             ("AFFICHER", widget.toggle_hidden, COLORS["green"]),
@@ -168,7 +168,7 @@ class DesktopWidget(ctk.CTkToplevel):
         header = ctk.CTkFrame(self.frame, fg_color="transparent")
         header.pack(fill="x", padx=12, pady=(10, 4))
         ctk.CTkLabel(
-            header, text="YT14  ·  LIVE", font=("Cascadia Mono", 10, "bold"),
+            header, text="TGC  ·  LIVE", font=("Cascadia Mono", 10, "bold"),
             text_color=COLORS["accent"], anchor="w",
         ).pack(side="left")
         ctk.CTkLabel(
@@ -395,7 +395,7 @@ class DesktopWidget(ctk.CTkToplevel):
         )
         frame.pack(fill="both", expand=True, padx=2, pady=2)
         ctk.CTkLabel(
-            frame, text="WIDGET YT14", font=("Cascadia Mono", 10, "bold"),
+            frame, text="WIDGET TGC", font=("Cascadia Mono", 10, "bold"),
             text_color=COLORS["accent"],
         ).pack(pady=(10, 6))
         buttons = [

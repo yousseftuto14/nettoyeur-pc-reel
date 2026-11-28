@@ -22,7 +22,7 @@ def _ps_literal(value: str) -> str:
 
 def notify(title: str, message: str) -> bool:
     """Affiche une bulle Windows. Retourne False et journalise si indisponible."""
-    safe_title = _ps_literal(str(title)[:_TITLE_LIMIT] or "Youssef Tuto14")
+    safe_title = _ps_literal(str(title)[:_TITLE_LIMIT] or "The Golden Clean")
     safe_message = _ps_literal(str(message)[:_MESSAGE_LIMIT] or "")
     script = (
         "Add-Type -AssemblyName System.Windows.Forms; "

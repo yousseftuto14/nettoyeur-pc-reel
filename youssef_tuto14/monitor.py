@@ -43,7 +43,7 @@ class MonitorService:
         if self._thread and self._thread.is_alive():
             return
         processes.prime_cpu()
-        self._thread = threading.Thread(target=self._loop, daemon=True, name="YT14-Monitor")
+        self._thread = threading.Thread(target=self._loop, daemon=True, name="TGC-Monitor")
         self._thread.start()
 
     def stop(self) -> None:

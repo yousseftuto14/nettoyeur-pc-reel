@@ -1,4 +1,4 @@
-"""Youssef Tuto14 v3 — interface hautes performances, dessinée sur mesure."""
+"""The Golden Clean v3 — interface hautes performances, dessinée sur mesure."""
 
 from __future__ import annotations
 
@@ -95,11 +95,11 @@ def _parse_log_entries(text: str) -> list[dict]:
     return entries
 
 
-class YoussefTuto14App(ctk.CTk):
+class TheGoldenCleanApp(ctk.CTk):
     def __init__(self) -> None:
         super().__init__()
         config.ensure_app_dirs()
-        log(f"Démarrage Youssef Tuto14 v{VERSION}")
+        log(f"Démarrage The Golden Clean v{VERSION}")
         version_history.record_current_version(VERSION)
 
         ctk.set_appearance_mode(config.APPEARANCE)
@@ -208,12 +208,12 @@ class YoussefTuto14App(ctk.CTk):
         )
         mark.pack(pady=(26, 12))
         ctk.CTkLabel(
-            mark, text="YT", font=("Cascadia Mono", 19, "bold"),
+            mark, text="TGC", font=("Cascadia Mono", 19, "bold"),
             text_color=COLORS["accent"],
         ).place(relx=0.5, rely=0.5, anchor="center")
 
         ctk.CTkLabel(
-            sidebar, text="YOUSSEF TUTO14", font=("Segoe UI", 16, "bold"),
+            sidebar, text="The Golden Clean", font=("Segoe UI", 16, "bold"),
             text_color=COLORS["text"],
         ).pack()
         ctk.CTkLabel(
@@ -701,7 +701,7 @@ class YoussefTuto14App(ctk.CTk):
 
     def _open_whitelist(self) -> None:
         window = ctk.CTkToplevel(self)
-        window.title("Applications protégées — Youssef Tuto14")
+        window.title("Applications protégées — The Golden Clean")
         window.geometry("440x440")
         window.transient(self)
         window.grab_set()
@@ -899,7 +899,7 @@ class YoussefTuto14App(ctk.CTk):
         snapshot = self.storage_scanner.snapshot()
         lines = [
             "==========================================================",
-            "  RAPPORT SYSTÈME — YOUSSEF TUTO14",
+            "  RAPPORT SYSTÈME — The Golden Clean",
             f"  Généré le {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}",
             "==========================================================",
             "",
@@ -939,9 +939,9 @@ class YoussefTuto14App(ctk.CTk):
             f"{utils.format_size(snapshot.scanned_bytes)} analysés",
             "",
             "Sécurité Windows : INTACTE",
-            "Signé Youssef Tuto14 — YOU2SEF TU TO 14",
+            "Signé Youssef — The Golden Clean",
         ]
-        target = Path.home() / "Desktop" / "YoussefTuto14-Rapport.txt"
+        target = Path.home() / "Desktop" / "The Golden Clean - Rapport.txt"
         try:
             target.write_text("\n".join(lines), encoding="utf-8")
             messagebox.showinfo("Rapport", f"Rapport enregistré :\n{target}")
@@ -1042,7 +1042,7 @@ class YoussefTuto14App(ctk.CTk):
         self.clean_status.configure(text="TERMINÉ.")
         lines = [
             "================================================",
-            "  YOUSSEF TUTO14  ·  RAPPORT DE NETTOYAGE",
+            "  The Golden Clean  ·  RAPPORT DE NETTOYAGE",
             "================================================",
             "",
         ]
@@ -1530,7 +1530,7 @@ class YoussefTuto14App(ctk.CTk):
 
     def _create_widget_dialog(self) -> None:
         window = ctk.CTkToplevel(self)
-        window.title("Nouveau widget — Youssef Tuto14")
+        window.title("Nouveau widget — The Golden Clean")
         window.geometry("440x610")
         window.transient(self)
         window.grab_set()
@@ -1805,7 +1805,7 @@ class YoussefTuto14App(ctk.CTk):
         )
         threading.Thread(
             target=self._duplicate_worker, args=(event,),
-            daemon=True, name="yt14-duplicates",
+            daemon=True, name="tgc-duplicates",
         ).start()
 
     def _duplicate_worker(self, event: threading.Event) -> None:
@@ -1961,7 +1961,7 @@ class YoussefTuto14App(ctk.CTk):
             parent=self,
             title="Exporter le journal (TXT)",
             defaultextension=".txt",
-            initialfile="youssef_tuto14_journal.txt",
+            initialfile="the_golden_clean_journal.txt",
             filetypes=(("Fichiers texte", "*.txt"), ("Tous les fichiers", "*.*")),
         )
         if not target:
@@ -1978,7 +1978,7 @@ class YoussefTuto14App(ctk.CTk):
             parent=self,
             title="Exporter le journal (JSON)",
             defaultextension=".json",
-            initialfile="youssef_tuto14_journal.json",
+            initialfile="the_golden_clean_journal.json",
             filetypes=(("Fichiers JSON", "*.json"), ("Tous les fichiers", "*.*")),
         )
         if target:
@@ -1989,7 +1989,7 @@ class YoussefTuto14App(ctk.CTk):
             parent=self,
             title="Exporter le journal (CSV)",
             defaultextension=".csv",
-            initialfile="youssef_tuto14_journal.csv",
+            initialfile="the_golden_clean_journal.csv",
             filetypes=(("Fichiers CSV", "*.csv"), ("Tous les fichiers", "*.*")),
         )
         if target:
@@ -2057,11 +2057,11 @@ class YoussefTuto14App(ctk.CTk):
         card.grid(row=0, column=0, sticky="nsew", padx=60, pady=24)
         card.grid_columnconfigure(0, weight=1)
         ctk.CTkLabel(
-            card, text="YT", font=("Cascadia Mono", 42, "bold"),
+            card, text="TGC", font=("Cascadia Mono", 42, "bold"),
             text_color=COLORS["accent"],
         ).pack(pady=(30, 6))
         ctk.CTkLabel(
-            card, text="YOUSSEF TUTO14", font=("Segoe UI", 24, "bold"),
+            card, text="The Golden Clean", font=("Segoe UI", 24, "bold"),
             text_color=COLORS["text"],
         ).pack()
         ctk.CTkLabel(
@@ -2117,7 +2117,7 @@ class YoussefTuto14App(ctk.CTk):
             release = updater.check_latest()
             self.after(0, lambda: self._offer_update(release))
 
-        threading.Thread(target=worker, daemon=True, name="yt14-updater").start()
+        threading.Thread(target=worker, daemon=True, name="tgc-updater").start()
 
     def _offer_update(self, release: dict | None) -> None:
         """Mode automatique : télécharge puis lance l'installateur sans clic."""
@@ -2137,7 +2137,7 @@ class YoussefTuto14App(ctk.CTk):
             try:
                 path = updater.download_release(release)
                 notifications.notify(
-                    "Youssef Tuto14",
+                    "The Golden Clean",
                     f"Mise à jour {release['version']} prête, installation en cours...",
                 )
                 self.after(0, lambda: self._launch_update(path))
@@ -2150,7 +2150,7 @@ class YoussefTuto14App(ctk.CTk):
                     ),
                 )
 
-        threading.Thread(target=worker, daemon=True, name="yt14-download").start()
+        threading.Thread(target=worker, daemon=True, name="tgc-download").start()
 
     def _launch_update(self, path: Path) -> None:
         log(f"Mise à jour auto : installateur prêt ({path}).")
@@ -2163,5 +2163,5 @@ class YoussefTuto14App(ctk.CTk):
 
 
 def run() -> None:
-    app = YoussefTuto14App()
+    app = TheGoldenCleanApp()
     app.mainloop()

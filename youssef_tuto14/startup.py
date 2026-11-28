@@ -21,7 +21,7 @@ import winreg
 from . import config, utils
 from .utils import log
 
-BACKUP_KEY = r"Software\Microsoft\YoussefTuto14\DisabledStartup"
+BACKUP_KEY = r"Software\Microsoft\TheGoldenClean\DisabledStartup"
 
 
 @dataclass

@@ -17,7 +17,7 @@ from . import config
 from .utils import log
 
 UPDATE_DIR = config.APP_DATA / "updates"
-USER_AGENT = "YoussefTuto14-Updater/4.1"
+USER_AGENT = "TheGoldenClean-Updater/4.1"
 
 
 def _version_key(raw: str) -> tuple:
@@ -82,7 +82,7 @@ def check_latest(repo: str | None = None) -> dict | None:
     return {
         "version": tag.lstrip("v"),
         "notes": str(data.get("body") or ""),
-        "name": str(asset.get("name") or "Installateur Youssef Tuto14.exe"),
+        "name": str(asset.get("name") or "Installateur The Golden Clean.exe"),
         "url": download_url,
         "sha256": sha256.lower(),
         "size": int(asset.get("size") or 0),
