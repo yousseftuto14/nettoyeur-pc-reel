@@ -1,4 +1,35 @@
-# 🛡️ YOUSSEF TUTO14 — YOU2SEF TU TO 14 · BUILD 4.1
+# 👋 Youssef Tuto14
+
+**Développeur et créateur d'applications** — passionné d'informatique, j'imagine, je code et je partage des outils qui rendent l'ordinateur plus simple et plus agréable à utiliser.
+
+> 💡 *« Construire des outils utiles, apprendre en public et grandir avec la communauté. »*
+
+## 🧭 À propos
+
+- 🧠 Passionné d'informatique : j'aime comprendre comment les choses fonctionnent, puis les améliorer.
+- 🛠️ Je conçois et partage mes applications ici : monitoring, nettoyage et optimisation Windows, ainsi qu'une application Android en Flutter/Dart.
+- 🤝 J'aime le code ouvert, la documentation claire et les projets qui durent.
+- 🎨 J'attache autant d'importance à la fluidité de l'interface qu'à la qualité du code.
+
+## 🎯 Ambitions
+
+- Devenir un développeur reconnu pour la **qualité** et la **fluidité** de ses applications.
+- Consolider mes compétences en **Flutter/Dart**, **Python** et bonnes pratiques (architecture, tests, CI/CD).
+- Construire une présence open source solide : projets maintenus, README clairs et communauté qui grandit.
+- Transformer chaque idée en produit réel, utilisable et partageable.
+
+## 🛠️ Stack & outils
+
+| Domaine | Technologies |
+| --- | --- |
+| Mobile | Flutter, Dart (Android) |
+| Desktop / scripts | Python |
+| Plateforme | Git, GitHub, Windows |
+| Centres d'intérêt | UI, performance, automatisation, système |
+
+## 🚀 Projets
+
+## 🛡️ Youssef Tuto14 — YOU2SEF TU TO 14 · Build 4.1
 
 Application **officielle installable** de monitoring, nettoyage et optimisation Windows.
 Interface "Aurore" (mauve profond / vert menthe / cyan), moteur de télémétrie séparé,
@@ -87,6 +118,32 @@ YoussefTuto14/
     ├── gpu.py / network.py
     └── config.py / utils.py / version.py
 ```
+
+## 📚 Bibliographie & ressources recommandées
+
+*Une sélection de lectures et de ressources qui nourrissent ma pratique. Ce sont des références recommandées, pas une liste d'ouvrages nécessairement lus.*
+
+**Fondamentaux & qualité du code**
+
+- Robert C. Martin — *Clean Code* : écrire du code lisible et maintenable.
+- Andrew Hunt & David Thomas — *The Pragmatic Programmer* : adopter une approche pragmatique du développement.
+- Erich Gamma, Richard Helm, Ralph Johnson & John Vlissides — *Design Patterns* : les solutions classiques d'architecture.
+- Thomas H. Cormen, Charles E. Leiserson, Ronald Rivest & Clifford Stein — *Introduction to Algorithms* : la base algorithmique.
+
+**Systèmes & bas niveau**
+
+- Randal E. Bryant & David R. O'Hallaron — *Computer Systems: A Programmer's Perspective* : comprendre la machine.
+- Donald E. Knuth — *The Art of Computer Programming* : la référence historique de l'algorithmique.
+
+**Documentation pratique**
+
+- [Documentation Flutter](https://docs.flutter.dev/)
+- [Documentation Python](https://docs.python.org/fr/3/)
+- [GitHub Docs — Profil & README](https://docs.github.com/fr/account-and-profile/setting-up-and-managing-your-github-profile)
+
+---
+
+📫 **Contact :** [yousseftuto14@gmail.com](mailto:yousseftuto14@gmail.com) · [GitHub @yousseftuto14](https://github.com/yousseftuto14)
 
 ## 👤 Auteur
 
