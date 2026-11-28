@@ -1,0 +1,1710 @@
+"""Youssef Tuto14 v3 — interface hautes performances, dessinée sur mesure."""
+
+from __future__ import annotations
+
+import queue
+import threading
+from datetime import datetime
+from pathlib import Path
+from tkinter import filedialog, messagebox
+from types import SimpleNamespace
+
+import customtkinter as ctk
+
+from . import (
+    cleaner, config, desktop_widgets, monitor, processes,
+    protection, settings, startup, storage, updater, utils,
+)
+from .config import COLORS
+from . import modernui
+from .modernui import ModernList, NetworkCard, StatCard, schedule_paint, shade
+from .utils import log
+from .version import APP_TAGLINE, AUTHOR, VERSION
+
+FONT_TITLE = ("Segoe UI", 25, "bold")
+FONT_H2 = ("Segoe UI", 17, "bold")
+FONT_H3 = ("Segoe UI", 13, "bold")
+FONT_BODY = ("Segoe UI", 12)
+FONT_SMALL = ("Segoe UI", 10)
+FONT_MONO = ("Cascadia Mono", 11)
+
+NAV = [
+    ("monitoring", "01", "MONITORING"),
+    ("processes", "02", "PROCESSUS"),
+    ("cleaning", "03", "NETTOYAGE"),
+    ("startup", "04", "DÉMARRAGE"),
+    ("storage", "05", "STOCKAGE"),
+    ("widgets", "06", "WIDGETS BUREAU"),
+    ("log", "07", "JOURNAL"),
+    ("about", "08", "À PROPOS"),
+]
+
+CATEGORY_COLORS = {
+    "Quotidien": COLORS["accent"],
+    "Performance": COLORS["green"],
+    "Réseau": COLORS["info"],
+    "Confidentialité": COLORS["pink"],
+    "Navigateurs": COLORS["orange"],
+    "Windows": COLORS["accent"],
+    "Graphiques": COLORS["purple"],
+    "Développeur": COLORS["green"],
+    "Applications": COLORS["orange"],
+}
+
+
+class YoussefTuto14App(ctk.CTk):
+    def __init__(self) -> None:
+        super().__init__()
+        config.ensure_app_dirs()
+        log("Démarrage Youssef Tuto14 v3")
+
+        ctk.set_appearance_mode(config.APPEARANCE)
+        ctk.set_default_color_theme(config.COLOR_THEME)
+        self.title(f"{config.APP_NAME}  {VERSION}")
+        self.geometry("1420x900")
+        self.minsize(1120, 720)
+        self.grid_columnconfigure(1, weight=1)
+        self.grid_rowconfigure(0, weight=1)
+
+        # État
+        self.views: dict[str, ctk.CTkFrame] = {}
+        self.nav_buttons: dict[str, ctk.CTkButton] = {}
+        self.current_view = "monitoring"
+        self.monitor_service = monitor.MonitorService()
+        self.preferences = settings.load()
+        self.storage_scanner = storage.StorageScanner()
+        self.selected_file: str | None = None
+        self.selected_folder: str | None = None
+        self.cleaning_vars: dict[str, ctk.BooleanVar] = {}
+        self.task_size_labels: dict[str, ctk.CTkLabel] = {}
+        self.cleaning_running = False
+        self.clean_queue: queue.Queue = queue.Queue()
+        self.selected_process = None
+        self.selected_startup = None
+        self.selected_disabled = None
+        self.process_search = ctk.StringVar(value="")
+        self.auto_refresh = ctk.BooleanVar(value=True)
+        self.poll_count = 0
+        self._resize_timer: str | None = None
+
+        self._build_sidebar()
+        self._build_content()
+        self.show_view("monitoring")
+        self.widget_manager = desktop_widgets.WidgetManager(self, self.monitor_service)
+        self.monitor_service.start()
+        self.widget_manager.restore_all()
+        self.bind("<Configure>", self._on_root_configure)
+        self.after(400, self._poll)
+        self.after(400, self._animate)
+        if settings.should_auto_clean():
+            self.after(5000, self._auto_clean_startup)
+        self.protocol("WM_DELETE_WINDOW", self._on_close)
+
+    def _auto_clean_startup(self) -> None:
+        tasks = [task for task in cleaner.get_tasks() if not task.caution]
+        results = cleaner.clean_tasks(tasks)
+        freed = sum(item.freed_bytes for item in results)
+        settings.mark_auto_clean_done()
+        log(f"Auto-nettoyage au démarrage : {utils.format_size(freed)} libérés")
+
+    def _on_root_configure(self, event=None) -> None:
+        """Suspend les canvas pendant le resize : aucun saccadé visible."""
+        if event is not None and event.widget is not self:
+            return
+        modernui.PAINT_PAUSED = True
+        if self._resize_timer:
+            try:
+                self.after_cancel(self._resize_timer)
+            except Exception:
+                pass
+        self._resize_timer = self.after(240, self._end_resize)
+
+    def _end_resize(self) -> None:
+        self._resize_timer = None
+        modernui.PAINT_PAUSED = False
+        self._repaint_all(self)
+
+    def _repaint_all(self, widget) -> None:
+        painter = getattr(widget, "_paint", None)
+        if callable(painter):
+            schedule_paint(widget, painter, 20)
+        try:
+            for child in widget.winfo_children():
+                self._repaint_all(child)
+        except Exception:
+            pass
+
+    def _on_close(self) -> None:
+        self.monitor_service.stop()
+        self.storage_scanner.cancel()
+        self.widget_manager.save()
+        self.destroy()
+
+    # ==================================================================
+    # Coquille
+    # ==================================================================
+    def _build_sidebar(self) -> None:
+        sidebar = ctk.CTkFrame(self, width=228, corner_radius=0, fg_color=COLORS["bg"])
+        sidebar.grid(row=0, column=0, sticky="nsew")
+        sidebar.grid_rowconfigure(99, weight=1)
+
+        mark = ctk.CTkFrame(
+            sidebar, width=58, height=58, corner_radius=16,
+            fg_color=shade(COLORS["accent"], 0.12),
+            border_width=1, border_color=shade(COLORS["accent"], 0.55),
+        )
+        mark.pack(pady=(26, 12))
+        ctk.CTkLabel(
+            mark, text="YT", font=("Cascadia Mono", 19, "bold"),
+            text_color=COLORS["accent"],
+        ).place(relx=0.5, rely=0.5, anchor="center")
+
+        ctk.CTkLabel(
+            sidebar, text="YOUSSEF TUTO14", font=("Segoe UI", 16, "bold"),
+            text_color=COLORS["text"],
+        ).pack()
+        ctk.CTkLabel(
+            sidebar, text=APP_TAGLINE, font=("Cascadia Mono", 10),
+            text_color=shade(COLORS["accent"], 0.8),
+        ).pack(pady=(2, 2))
+        ctk.CTkLabel(
+            sidebar, text=f"BUILD {VERSION} / GEEK EDITION", font=("Cascadia Mono", 9),
+            text_color=COLORS["text_muted"],
+        ).pack(pady=(0, 20))
+
+        ctk.CTkFrame(sidebar, height=1, fg_color=COLORS["border"]).pack(
+            fill="x", padx=18, pady=(0, 12)
+        )
+
+        for key, number, label in NAV:
+            button = ctk.CTkButton(
+                sidebar,
+                text=f"  {number}   {label}",
+                anchor="w", height=40, font=FONT_BODY,
+                fg_color="transparent", text_color=COLORS["text_muted"],
+                hover_color=COLORS["panel_light"], corner_radius=9,
+                command=lambda item=key: self.show_view(item),
+            )
+            button.pack(fill="x", padx=12, pady=2)
+            self.nav_buttons[key] = button
+
+        bottom = ctk.CTkFrame(sidebar, fg_color=COLORS["panel"], corner_radius=14)
+        bottom.pack(fill="x", padx=12, pady=(0, 16), side="bottom")
+        self.clock = ctk.CTkLabel(
+            bottom, text="--:--:--", font=("Cascadia Mono", 19, "bold"),
+            text_color=COLORS["accent"],
+        )
+        self.clock.pack(anchor="w", padx=14, pady=(12, 0))
+        self.admin_status = ctk.CTkLabel(
+            bottom, text="", font=FONT_SMALL,
+            text_color=COLORS["text_muted"], anchor="w",
+        )
+        self.admin_status.pack(fill="x", padx=14, pady=(2, 6))
+        if not utils.is_admin():
+            ctk.CTkButton(
+                bottom, text="ÉLÉVATION ADMIN", font=FONT_SMALL, height=28,
+                fg_color=COLORS["orange"], hover_color="#D9930F",
+                text_color="#160F05", command=utils.request_admin,
+            ).pack(fill="x", padx=10, pady=(0, 10))
+
+    def _build_content(self) -> None:
+        root = ctk.CTkFrame(self, fg_color=COLORS["bg"], corner_radius=0)
+        root.grid(row=0, column=1, sticky="nsew")
+        root.grid_columnconfigure(0, weight=1)
+        root.grid_rowconfigure(2, weight=1)
+
+        header = ctk.CTkFrame(root, height=74, fg_color="transparent")
+        header.grid(row=0, column=0, sticky="ew", padx=28, pady=(18, 2))
+        self.header_title = ctk.CTkLabel(
+            header, text="", font=FONT_TITLE, text_color=COLORS["text"], anchor="w"
+        )
+        self.header_title.pack(side="left")
+
+        status = ctk.CTkFrame(
+            header, corner_radius=14, fg_color=COLORS["panel"],
+            border_width=1, border_color=COLORS["border"],
+        )
+        status.pack(side="right")
+        self.live = ctk.CTkLabel(
+            status, text="● LIVE", font=FONT_SMALL, text_color=COLORS["green"]
+        )
+        self.live.pack(side="left", padx=12, pady=6)
+        self.header_stats = ctk.CTkLabel(
+            status, text="CPU —   RAM —", font=FONT_MONO,
+            text_color=COLORS["text_muted"],
+        )
+        self.header_stats.pack(side="left", padx=(0, 12))
+
+        ctk.CTkLabel(
+            root,
+            text="SYSTÈME PROTÉGÉ  ·  aucun fichier Windows, antivirus ou pare-feu modifié",
+            font=FONT_SMALL, text_color=shade(COLORS["green"], 0.85), anchor="w",
+        ).grid(row=1, column=0, sticky="ew", padx=28, pady=(0, 8))
+
+        holder = ctk.CTkFrame(root, fg_color="transparent")
+        holder.grid(row=2, column=0, sticky="nsew", padx=20, pady=(0, 18))
+        holder.grid_columnconfigure(0, weight=1)
+        holder.grid_rowconfigure(0, weight=1)
+
+        for key, builder in (
+            ("monitoring", self._build_monitoring),
+            ("processes", self._build_processes),
+            ("cleaning", self._build_cleaning),
+            ("startup", self._build_startup),
+            ("storage", self._build_storage),
+            ("widgets", self._build_widgets),
+            ("log", self._build_log),
+            ("about", self._build_about),
+        ):
+            view = ctk.CTkFrame(holder, fg_color="transparent")
+            view.grid(row=0, column=0, sticky="nsew")
+            builder(view)
+            self.views[key] = view
+
+    def show_view(self, key: str) -> None:
+        self.current_view = key
+        for name, view in self.views.items():
+            view.tkraise() if name == key else view.lower()
+        titles = {
+            "monitoring": "Centre de contrôle",
+            "processes": "Processus & mémoire",
+            "cleaning": "Nettoyage intégral",
+            "startup": "Démarrage système",
+            "storage": "Analyse du stockage",
+            "widgets": "Widgets du bureau",
+            "log": "Journal des opérations",
+            "about": "Signature",
+        }
+        self.header_title.configure(text=titles.get(key, key))
+        for name, button in self.nav_buttons.items():
+            button.configure(
+                fg_color=shade(COLORS["accent"], 0.13) if name == key else "transparent",
+                text_color=COLORS["accent"] if name == key else COLORS["text_muted"],
+            )
+        if key == "processes":
+            self._refresh_processes()
+        elif key == "cleaning":
+            self._populate_tasks()
+        elif key == "startup":
+            self._refresh_startup()
+        elif key == "storage":
+            self._refresh_storage_ui()
+        elif key == "widgets":
+            self._refresh_widgets_ui()
+        elif key == "log":
+            self._refresh_log()
+
+    # ==================================================================
+    # Monitoring
+    # ==================================================================
+    def _build_monitoring(self, parent: ctk.CTkFrame) -> None:
+        scroll = ctk.CTkScrollableFrame(parent, fg_color="transparent")
+        scroll.pack(fill="both", expand=True)
+        scroll.grid_columnconfigure((0, 1, 2, 3), weight=1)
+
+        ctk.CTkLabel(
+            scroll, text="TÉLÉMÉTRIE SYSTÈME  /  FLUX CONTINU",
+            font=FONT_SMALL, text_color=COLORS["text_muted"], anchor="w",
+        ).grid(row=0, column=0, columnspan=4, sticky="w", pady=(0, 12))
+
+        self.cpu_card = StatCard(scroll, "PROCESSEUR", COLORS["accent"])
+        self.ram_card = StatCard(scroll, "MÉMOIRE VIVE", COLORS["green"])
+        self.gpu_card = StatCard(scroll, "GRAPHIQUES", COLORS["purple"])
+        self.net_card = NetworkCard(scroll)
+        for index, card in enumerate(
+            (self.cpu_card, self.ram_card, self.gpu_card, self.net_card)
+        ):
+            card.grid(row=1, column=index, sticky="nsew", padx=(0 if index == 0 else 10, 0))
+
+        top_frame = ctk.CTkFrame(
+            scroll, fg_color=COLORS["panel"], corner_radius=14,
+            border_width=1, border_color=COLORS["border"],
+        )
+        top_frame.grid(row=2, column=0, columnspan=3, sticky="nsew", pady=(14, 0))
+        top_frame.grid_columnconfigure(0, weight=1)
+        top_frame.grid_rowconfigure(1, weight=1)
+        head = ctk.CTkFrame(top_frame, fg_color="transparent")
+        head.grid(row=0, column=0, sticky="ew", padx=16, pady=(12, 4))
+        ctk.CTkLabel(
+            head, text="CONSOMMATEURS EN DIRECT", font=FONT_H3,
+            text_color=COLORS["text"],
+        ).pack(side="left")
+        ctk.CTkLabel(
+            head, text="CALCUL EN ARRIÈRE-PLAN", font=FONT_SMALL,
+            text_color=COLORS["text_muted"],
+        ).pack(side="right")
+        self.top_list = ModernList(
+            top_frame,
+            columns=[
+                {"key": "name", "label": "PROCESSUS"},
+                {"key": "cpu", "label": "CPU", "kind": "bar",
+                 "width": 110, "max": 100, "color": COLORS["accent"], "suffix": "%"},
+                {"key": "memory", "label": "RAM", "kind": "bar",
+                 "width": 130, "max": 1024, "color": COLORS["green"], "suffix": "Mo"},
+                {"key": "pid", "label": "PID", "width": 70},
+            ],
+            row_height=36, height=260,
+        )
+        self.top_list.grid(row=1, column=0, sticky="nsew", padx=6, pady=(0, 8))
+
+        actions = ctk.CTkFrame(
+            scroll, fg_color=COLORS["panel"], corner_radius=14,
+            border_width=1, border_color=COLORS["border"],
+        )
+        actions.grid(row=2, column=3, sticky="nsew", padx=(10, 0), pady=(14, 0))
+        ctk.CTkLabel(
+            actions, text="ACTIONS RAPIDES", font=FONT_H3, text_color=COLORS["text"]
+        ).pack(anchor="w", padx=16, pady=(14, 10))
+
+        for text, color, command in (
+            ("LIBÉRER LA RAM", COLORS["green"], self._free_ram),
+            ("FERMER APPS SÛRES", COLORS["orange"], self._close_all_safe),
+            ("APPLIS PROTÉGÉES", COLORS["purple"], self._open_whitelist),
+            ("MODE PERFORMANCE", COLORS["orange"], self._performance_mode),
+            ("RAPPORT SYSTÈME", COLORS["info"], self._export_report),
+            ("GESTION DÉMARRAGE", COLORS["pink"], lambda: self.show_view("startup")),
+            ("NETTOYAGE COMPLET", COLORS["accent"], self._quick_full_clean),
+        ):
+            ctk.CTkButton(
+                actions, text=text, height=38, font=FONT_BODY, anchor="w",
+                fg_color=shade(color, 0.16), hover_color=shade(color, 0.32),
+                text_color=color, border_width=1,
+                border_color=shade(color, 0.4), command=command,
+            ).pack(fill="x", padx=14, pady=4)
+
+        ctk.CTkLabel(
+            actions,
+            text="Chaque action exclut le système, la sécurité\n"
+                 "et tes applications protégées.",
+            font=FONT_SMALL, text_color=COLORS["text_muted"],
+            justify="left", anchor="w",
+        ).pack(fill="x", padx=16, pady=(14, 16))
+
+    def _poll(self) -> None:
+        """Lit le snapshot du thread de monitoring (jamais de calcul lourd ici)."""
+        try:
+            data = self.monitor_service.snapshot()
+            ram_total_mb = max(1, data["ram_total"] / (1024 * 1024))
+
+            self.cpu_card.update(data["cpu"], f"{data['process_count']} processus actifs")
+            self.ram_card.update(
+                data["ram"],
+                f"{utils.format_size(data['ram_used'])} / {utils.format_size(data['ram_total'])}\n"
+                f"Disque ↓ {utils.format_size(data['disk_read'])}/s  ↑ {utils.format_size(data['disk_write'])}/s",
+            )
+            self.gpu_card.update(
+                data["gpu_usage"],
+                f"{data['gpu_name'][:30]}\n{data['gpu_source']}",
+                available=data["gpu_usage"] is not None,
+            )
+            self.net_card.update(data)
+            self.header_stats.configure(
+                text=f"CPU {data['cpu']:.0f}%   RAM {data['ram']:.0f}%"
+            )
+            self.clock.configure(text=data["time"] or datetime.now().strftime("%H:%M:%S"))
+            self.admin_status.configure(
+                text="ADMINISTRATEUR" if utils.is_admin() else "MODE UTILISATEUR"
+            )
+            self.live.configure(
+                text="● LIVE",
+                text_color=COLORS["green"] if self.poll_count % 2 == 0 else shade(COLORS["green"], 0.6),
+            )
+
+            if (
+                self.current_view == "monitoring"
+                and self.poll_count % 2 == 0
+                and not modernui.PAINT_PAUSED
+            ):
+                rows = [
+                    {
+                        "name": item["name"],
+                        "cpu": item["cpu"],
+                        "memory": item["memory"] / (1024 * 1024),
+                        "pid": str(item["pid"]),
+                    }
+                    for item in data["top"]
+                ]
+                self.top_list.set_rows(rows)
+            if self.current_view == "processes" and self.auto_refresh.get() and self.poll_count % 3 == 0:
+                self._refresh_processes()
+            self.storage_scanner.sample_io()
+            if (
+                self.current_view == "storage"
+                and self.poll_count % 2 == 0
+                and not modernui.PAINT_PAUSED
+            ):
+                self._refresh_storage_ui()
+        except Exception as exc:
+            log(f"Poll : {exc}", "WARNING")
+        self.poll_count += 1
+        self.after(config.POLL_MS, self._poll)
+
+    def _animate(self) -> None:
+        if self.current_view == "monitoring" and not modernui.PAINT_PAUSED:
+            for card in (self.cpu_card, self.ram_card, self.gpu_card):
+                card.gauge.tick()
+        self.after(config.UI_TICK_MS, self._animate)
+
+    # ==================================================================
+    # Processus
+    # ==================================================================
+    def _build_processes(self, parent: ctk.CTkFrame) -> None:
+        parent.grid_columnconfigure(0, weight=1)
+        parent.grid_rowconfigure(2, weight=1)
+
+        toolbar = ctk.CTkFrame(parent, fg_color="transparent")
+        toolbar.grid(row=0, column=0, sticky="ew", pady=(0, 8))
+        for text, command in (
+            ("ACTUALISER", self._refresh_processes),
+            ("TRI CPU", lambda: self._refresh_processes("cpu")),
+            ("TRI RAM", lambda: self._refresh_processes("memory")),
+            ("FERMER", self._terminate_selected),
+            ("DÉTAILS", self._show_process_details),
+        ):
+            ctk.CTkButton(
+                toolbar, text=text, height=32, font=FONT_SMALL,
+                fg_color=COLORS["panel_light"], hover_color=COLORS["border"],
+                command=command,
+            ).pack(side="left", padx=(0, 6))
+        ctk.CTkCheckBox(
+            toolbar, text="AUTO", variable=self.auto_refresh, font=FONT_SMALL,
+            checkbox_width=14, checkbox_height=14,
+        ).pack(side="right", padx=(8, 0))
+        ctk.CTkEntry(
+            toolbar, textvariable=self.process_search, placeholder_text="Rechercher…",
+            width=170, height=32, font=FONT_SMALL,
+        ).pack(side="right")
+        self.process_search.trace_add("write", self._on_search_change)
+
+        actions = ctk.CTkFrame(parent, fg_color="transparent")
+        actions.grid(row=1, column=0, sticky="ew", pady=(0, 8))
+        for text, color, command in (
+            ("LIBÉRER RAM >150 Mo", COLORS["green"], self._free_ram),
+            ("TOUT FERMER (SAFE)", COLORS["orange"], self._close_all_safe),
+            ("PROTÉGER LA SÉLECTION", COLORS["purple"], self._protect_selected),
+            ("MES PROTÉGÉES", COLORS["accent"], self._open_whitelist),
+        ):
+            ctk.CTkButton(
+                actions, text=text, height=30, font=FONT_SMALL,
+                fg_color=shade(color, 0.15), hover_color=shade(color, 0.3),
+                text_color=color, border_width=1, border_color=shade(color, 0.35),
+                command=command,
+            ).pack(side="left", padx=(0, 6))
+
+        self.process_list = ModernList(
+            parent,
+            columns=[
+                {"key": "name", "label": "PROCESSUS"},
+                {"key": "cpu", "label": "CPU", "kind": "bar",
+                 "width": 110, "max": 100, "color": COLORS["accent"], "suffix": "%"},
+                {"key": "memory", "label": "MÉMOIRE", "kind": "bar",
+                 "width": 150, "max": 1024, "color": COLORS["green"], "suffix": "Mo"},
+                {"key": "pid", "label": "PID", "width": 70},
+                {"key": "protected", "label": "SÉCURITÉ", "kind": "dot", "width": 70},
+            ],
+            row_height=36, height=400,
+            on_select=lambda row: setattr(self, "selected_process", row.get("_item")),
+            on_double=self._show_process_details,
+        )
+        self.process_list.grid(row=2, column=0, sticky="nsew")
+        self.process_status = ctk.CTkLabel(
+            parent, text="", font=FONT_SMALL,
+            text_color=COLORS["text_muted"], anchor="w",
+        )
+        self.process_status.grid(row=3, column=0, sticky="w", pady=(6, 0))
+
+    def _on_search_change(self, *_args) -> None:
+        """Debounce : on ne recalcule la liste qu'après une pause de frappe."""
+        if getattr(self, "_search_timer", None):
+            try:
+                self.after_cancel(self._search_timer)
+            except Exception:
+                pass
+        self._search_timer = self.after(180, self._refresh_processes)
+
+    def _refresh_processes(self, sort_by: str = "memory") -> None:
+        """Lit le snapshot du thread : aucun scan disque/CPU dans l'interface."""
+        try:
+            snapshot = self.monitor_service.snapshot()
+            items = [
+                SimpleNamespace(
+                    pid=item["pid"],
+                    name=item["name"],
+                    cpu=item["cpu"],
+                    memory_mb=item["memory"] / (1024 * 1024),
+                    protected=item["protected"],
+                )
+                for item in snapshot["all_processes"]
+            ]
+            query = self.process_search.get().strip().lower()
+            if query:
+                items = [item for item in items if query in item.name.lower()]
+            if sort_by == "cpu":
+                items.sort(key=lambda item: item.cpu, reverse=True)
+            elif sort_by == "name":
+                items.sort(key=lambda item: item.name.lower())
+            else:
+                items.sort(key=lambda item: item.memory_mb, reverse=True)
+            rows = [
+                {
+                    "name": item.name,
+                    "cpu": item.cpu,
+                    "memory": item.memory_mb,
+                    "pid": str(item.pid),
+                    "protected": COLORS["green"] if item.protected else shade(COLORS["border"], 1.6),
+                    "_item": item,
+                }
+                for item in items
+            ]
+            self.process_list.set_rows(rows)
+            self.process_status.configure(
+                text=f"{len(items)} processus  ·  vert = système, sécurité ou appli protégée"
+            )
+        except Exception as exc:
+            log(f"Processus : {exc}", "WARNING")
+
+    def _terminate_selected(self) -> None:
+        item = self.selected_process
+        if not item:
+            messagebox.showinfo("Sélection", "Sélectionne un processus.")
+            return
+        if item.protected:
+            messagebox.showwarning("Protégé", "Ce processus est protégé — fermeture refusée.")
+            return
+        if not messagebox.askyesno(
+            "Fermer", f"Fermer « {item.name} » (PID {item.pid}) ?\n\n"
+            "Données non enregistrées potentiellement perdues."
+        ):
+            return
+        ok, message = processes.terminate_process(item.pid)
+        self._refresh_processes()
+        messagebox.showinfo("Résultat", ("OK — " if ok else "Échec — ") + message)
+
+    def _free_ram(self) -> None:
+        candidates = processes.collect_safe_processes(min_memory_mb=150.0)
+        if not candidates:
+            messagebox.showinfo("RAM", "Aucune application libérable au-dessus de 150 Mo.")
+            return
+        names = "\n".join(f"• {name} ({memory:.0f} Mo)" for _, name, memory in candidates[:12])
+        if not messagebox.askyesno(
+            "Libérer la RAM",
+            f"{len(candidates)} application(s) concernée(s) :\n{names}\n\n"
+            "Système, sécurité et applis protégées exclus. Continuer ?",
+        ):
+            return
+        results = processes.terminate_many(candidates)
+        self._refresh_processes()
+        self._report("RAM libérée", results)
+
+    def _close_all_safe(self) -> None:
+        candidates = processes.collect_safe_processes(min_memory_mb=0.0)
+        if not candidates:
+            messagebox.showinfo("Aucune cible", "Aucune application fermable en sécurité.")
+            return
+        names = "\n".join(f"• {name}" for _, name, _ in candidates[:15])
+        if not messagebox.askyesno(
+            "Fermeture sûre",
+            f"{len(candidates)} application(s) vont être fermées :\n{names}"
+            + ("\n…" if len(candidates) > 15 else "")
+            + "\n\nEnregistre tes documents avant de continuer.\n"
+            "Windows et la sécurité restent intacts.\n\nContinuer ?",
+        ):
+            return
+        results = processes.terminate_many(candidates)
+        self._refresh_processes()
+        self._report("Applications fermées", results)
+
+    def _report(self, title: str, results: list[tuple[bool, str]]) -> None:
+        ok = sum(1 for success, _ in results if success)
+        messagebox.showinfo(
+            title,
+            f"{ok} fermé(s) avec succès.\n{len(results) - ok} ignoré(s) ou déjà fermé(s).",
+        )
+
+    def _protect_selected(self) -> None:
+        item = self.selected_process
+        if not item:
+            messagebox.showinfo("Sélection", "Sélectionne un processus.")
+            return
+        protection.add(item.name)
+        self._refresh_processes()
+        messagebox.showinfo(
+            "Protégée", f"« {item.name} » ne sera plus jamais fermée automatiquement."
+        )
+
+    def _show_process_details(self, row=None) -> None:
+        item = self.selected_process
+        if not item:
+            messagebox.showinfo("Sélection", "Sélectionne un processus.")
+            return
+        details = processes.get_details(item.pid)
+        messagebox.showinfo(
+            "Détails", "\n".join(f"{key} : {value}" for key, value in details.items())
+        )
+
+    def _open_whitelist(self) -> None:
+        window = ctk.CTkToplevel(self)
+        window.title("Applications protégées — Youssef Tuto14")
+        window.geometry("440x440")
+        window.transient(self)
+        window.grab_set()
+        ctk.CTkLabel(
+            window, text="APPLICATIONS TOUJOURS GARDÉES",
+            font=FONT_H2, text_color=COLORS["text"],
+        ).pack(pady=(20, 4))
+        ctk.CTkLabel(
+            window, text="Exclues de toute fermeture automatique.",
+            font=FONT_SMALL, text_color=COLORS["text_muted"],
+        ).pack(pady=(0, 14))
+        scroll = ctk.CTkScrollableFrame(window, fg_color=COLORS["panel"], corner_radius=12)
+        scroll.pack(fill="both", expand=True, padx=18)
+
+        def rebuild() -> None:
+            for child in list(scroll.winfo_children()):
+                child.destroy()
+            names = sorted(protection.load_whitelist())
+            if not names:
+                ctk.CTkLabel(
+                    scroll, text="Aucune application protégée.",
+                    font=FONT_SMALL, text_color=COLORS["text_muted"],
+                ).pack(pady=24)
+            for name in names:
+                row = ctk.CTkFrame(scroll, fg_color=COLORS["panel_light"], corner_radius=8)
+                row.pack(fill="x", padx=6, pady=3)
+                ctk.CTkLabel(
+                    row, text=name, font=FONT_BODY,
+                    text_color=COLORS["text"], anchor="w",
+                ).pack(side="left", padx=12, pady=8)
+                ctk.CTkButton(
+                    row, text="RETIRER", width=70, height=24, font=FONT_SMALL,
+                    fg_color=shade(COLORS["danger"], 0.2),
+                    text_color=COLORS["danger"],
+                    command=lambda item=name: (protection.remove(item), rebuild()),
+                ).pack(side="right", padx=8)
+
+        rebuild()
+        ctk.CTkButton(
+            window, text="FERMER", height=34,
+            command=lambda: (window.grab_release(), window.destroy()),
+        ).pack(pady=16)
+
+    # ==================================================================
+    # Nettoyage
+    # ==================================================================
+    def _build_cleaning(self, parent: ctk.CTkFrame) -> None:
+        parent.grid_columnconfigure(0, weight=3)
+        parent.grid_columnconfigure(1, weight=2)
+        parent.grid_rowconfigure(0, weight=1)
+
+        left = ctk.CTkFrame(
+            parent, fg_color=COLORS["panel"], corner_radius=14,
+            border_width=1, border_color=COLORS["border"],
+        )
+        left.grid(row=0, column=0, sticky="nsew")
+        left.grid_rowconfigure(1, weight=1)
+        controls = ctk.CTkFrame(left, fg_color="transparent")
+        controls.grid(row=0, column=0, sticky="ew", padx=14, pady=12)
+        for text, command in (
+            ("SÛR", lambda: self._select_tasks(default_only=True)),
+            ("TOUT", lambda: self._select_tasks()),
+            ("RIEN", lambda: self._select_tasks(none=True)),
+        ):
+            ctk.CTkButton(
+                controls, text=text, height=28, width=64, font=FONT_SMALL,
+                fg_color=COLORS["panel_light"], hover_color=COLORS["border"],
+                command=command,
+            ).pack(side="left", padx=(0, 6))
+        ctk.CTkButton(
+            controls, text="TOUT NETTOYER (SÛR)", height=28, font=FONT_SMALL,
+            fg_color=shade(COLORS["accent"], 0.18), text_color=COLORS["accent"],
+            border_width=1, border_color=shade(COLORS["accent"], 0.45),
+            command=self._quick_full_clean,
+        ).pack(side="right")
+
+        self.task_list = ctk.CTkScrollableFrame(left, fg_color="transparent")
+        self.task_list.grid(row=1, column=0, sticky="nsew", padx=8, pady=(0, 10))
+
+        right = ctk.CTkFrame(
+            parent, fg_color=COLORS["panel"], corner_radius=14,
+            border_width=1, border_color=COLORS["border"],
+        )
+        right.grid(row=0, column=1, sticky="nsew", padx=(12, 0))
+        right.grid_rowconfigure(6, weight=1)
+        ctk.CTkLabel(
+            right, text="EXÉCUTION", font=FONT_H3, text_color=COLORS["text"]
+        ).pack(anchor="w", padx=16, pady=(16, 6))
+        self.clean_status = ctk.CTkLabel(
+            right, text="PRÊT.", font=FONT_SMALL,
+            text_color=COLORS["text_muted"], anchor="w",
+        )
+        self.clean_status.pack(fill="x", padx=16)
+        self.clean_progress = ctk.CTkProgressBar(
+            right, height=8, progress_color=COLORS["accent"], fg_color=COLORS["border"]
+        )
+        self.clean_progress.set(0)
+        self.clean_progress.pack(fill="x", padx=16, pady=(10, 6))
+        ctk.CTkButton(
+            right, text="NETTOYER LA SÉLECTION", height=42, font=FONT_BODY,
+            fg_color=COLORS["accent"], hover_color=shade(COLORS["accent"], 0.8),
+            text_color=COLORS["bg"], command=self._clean_selected,
+        ).pack(fill="x", padx=16, pady=(8, 4))
+        ctk.CTkButton(
+            right, text="ESTIMER LA TAILLE", height=30, font=FONT_SMALL,
+            fg_color=COLORS["panel_light"], hover_color=COLORS["border"],
+            command=self._estimate_sizes,
+        ).pack(fill="x", padx=16, pady=(4, 6))
+        self.auto_clean_var = ctk.BooleanVar(
+            value=bool(self.preferences.get("auto_clean", False))
+        )
+        ctk.CTkCheckBox(
+            right, text="NETTOYAGE SÛR AU DÉMARRAGE",
+            variable=self.auto_clean_var, font=FONT_SMALL,
+            checkbox_width=16, checkbox_height=16,
+            fg_color=COLORS["accent"], command=self._toggle_auto_clean,
+        ).pack(anchor="w", padx=16, pady=(0, 8))
+        self.result_box = ctk.CTkTextbox(
+            right, font=FONT_MONO, fg_color=COLORS["bg"], text_color=COLORS["text_muted"]
+        )
+        self.result_box.pack(fill="both", expand=True, padx=16, pady=(0, 16))
+        self.result_box.insert("1.0", "Les résultats apparaîtront ici.\n")
+        self.result_box.configure(state="disabled")
+        self._populate_tasks()
+
+    def _populate_tasks(self) -> None:
+        for child in list(self.task_list.winfo_children()):
+            child.destroy()
+        self.cleaning_vars.clear()
+        self.task_size_labels.clear()
+        for task in cleaner.get_tasks():
+            row = ctk.CTkFrame(
+                self.task_list, fg_color=COLORS["panel_light"], corner_radius=10
+            )
+            row.pack(fill="x", padx=4, pady=3)
+            variable = ctk.BooleanVar(value=task.enabled_by_default)
+            self.cleaning_vars[task.id] = variable
+            top = ctk.CTkFrame(row, fg_color="transparent")
+            top.pack(fill="x", padx=10, pady=(8, 0))
+            ctk.CTkCheckBox(
+                top, text="", variable=variable, width=22,
+                checkbox_width=18, checkbox_height=18,
+                fg_color=COLORS["accent"], hover_color=shade(COLORS["accent"], 0.7),
+            ).pack(side="left")
+            color = CATEGORY_COLORS.get(task.category, COLORS["accent"])
+            ctk.CTkLabel(
+                top, text=task.name, font=FONT_BODY,
+                text_color=COLORS["text"], anchor="w",
+            ).pack(side="left", padx=(6, 0))
+            badge = "ADMIN" if task.requires_admin else ("OPT." if task.caution else "")
+            if badge:
+                ctk.CTkLabel(
+                    top, text=badge, font=FONT_SMALL,
+                    text_color=COLORS["orange"] if task.caution else COLORS["info"],
+                ).pack(side="right")
+            ctk.CTkLabel(
+                row, text=task.description, font=FONT_SMALL,
+                text_color=COLORS["text_muted"], anchor="w", justify="left",
+            ).pack(fill="x", padx=36, pady=(1, 0))
+            size_label = ctk.CTkLabel(
+                row, text=task.category, font=FONT_SMALL,
+                text_color=color, anchor="w",
+            )
+            size_label.pack(fill="x", padx=36, pady=(1, 8))
+            self.task_size_labels[task.id] = size_label
+
+    def _select_tasks(self, default_only: bool = False, none: bool = False) -> None:
+        for task in cleaner.get_tasks():
+            self.cleaning_vars[task.id].set(
+                False if none else (task.enabled_by_default if default_only else True)
+            )
+
+    def _performance_mode(self) -> None:
+        """Un clic : libère la RAM, vide le cache DNS et les caches sûrs."""
+        candidates = processes.collect_safe_processes(min_memory_mb=100.0)
+        dns = [task for task in cleaner.get_tasks() if task.id == "dns"]
+        detail = (
+            f"{len(candidates)} application(s) > 100 Mo fermée(s), "
+            "cache DNS vidé."
+        )
+        if not messagebox.askyesno(
+            "Mode performance",
+            f"{detail}\n\nSystème, sécurité et applis protégées exclus.\nContinuer ?",
+        ):
+            return
+        results = processes.terminate_many(candidates)
+        for task in dns:
+            cleaner.clean_task(task)
+        self._refresh_processes()
+        self._report("MODE PERFORMANCE", results)
+
+    def _export_report(self) -> None:
+        """Écrit un rapport texte complet sur le Bureau."""
+        data = self.monitor_service.snapshot()
+        snapshot = self.storage_scanner.snapshot()
+        lines = [
+            "==========================================================",
+            "  RAPPORT SYSTÈME — YOUSSEF TUTO14",
+            f"  Généré le {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}",
+            "==========================================================",
+            "",
+            f"Processeur      : {data['cpu']:.0f} %",
+            f"Mémoire         : {data['ram']:.0f} % "
+            f"({utils.format_size(data['ram_used'])} / {utils.format_size(data['ram_total'])})",
+            f"GPU             : {data['gpu_name']} — "
+            f"{('%.0f %%' % data['gpu_usage']) if data['gpu_usage'] is not None else '—'}",
+            f"Réseau Wi-Fi    : {data['net_ssid']} "
+            f"↓ {utils.format_size(data['net_down'])}/s ↑ {utils.format_size(data['net_up'])}/s",
+            f"Disque C:       : {data['disk']:.0f} % "
+            f"({utils.format_size(data['disk_free'])} libres)",
+            f"E/S disque      : ↓ {utils.format_size(data['disk_read'])}/s "
+            f"↑ {utils.format_size(data['disk_write'])}/s",
+            f"Processus       : {data['process_count']}",
+            f"Uptime          : {data['uptime']}",
+            "",
+            "---- Top 10 consommateurs (RAM) ----",
+        ]
+        for item in data["top"][:10]:
+            lines.append(
+                f"  {item['name'][:34]:34}  "
+                f"{item['memory'] / (1024 * 1024):8.1f} Mo  {item['cpu']:5.1f} % CPU"
+            )
+        lines += [
+            "",
+            "---- Stockage ----",
+        ]
+        for drive in snapshot.drives:
+            lines.append(
+                f"  {drive['device']}  {drive['percent']:.0f} %  "
+                f"{utils.format_size(drive['free'])} libres"
+            )
+        lines += [
+            "",
+            f"Dernier scan : {snapshot.scanned_files} fichiers, "
+            f"{utils.format_size(snapshot.scanned_bytes)} analysés",
+            "",
+            "Sécurité Windows : INTACTE",
+            "Signé Youssef Tuto14 — YOU2SEF TU TO 14",
+        ]
+        target = Path.home() / "Desktop" / "YoussefTuto14-Rapport.txt"
+        try:
+            target.write_text("\n".join(lines), encoding="utf-8")
+            messagebox.showinfo("Rapport", f"Rapport enregistré :\n{target}")
+        except Exception as exc:
+            messagebox.showerror("Rapport", f"Échec : {exc}")
+
+    def _toggle_auto_clean(self) -> None:
+        self.preferences["auto_clean"] = bool(self.auto_clean_var.get())
+        settings.save(self.preferences)
+        log(f"Auto-nettoyage au démarrage : {'activé' if self.auto_clean_var.get() else 'désactivé'}")
+
+    def _quick_full_clean(self) -> None:
+        tasks = [task for task in cleaner.get_tasks() if not task.caution]
+        if self.cleaning_running:
+            messagebox.showinfo("Occupé", "Un nettoyage est déjà en cours.")
+            return
+        self.show_view("cleaning")
+        if messagebox.askyesno(
+            "Nettoyage intégral",
+            f"{len(tasks)} tâches de cache sûres vont être exécutées.\n\n"
+            "Système, sécurité et fichiers protégés exclus.\nContinuer ?",
+        ):
+            for task in cleaner.get_tasks():
+                self.cleaning_vars[task.id].set(not task.caution)
+            self._start_cleaning(tasks)
+
+    def _estimate_sizes(self) -> None:
+        self.clean_status.configure(text="ESTIMATION…")
+        self.update_idletasks()
+
+        def worker() -> None:
+            sizes = {task.id: cleaner.estimate_size(task) for task in cleaner.get_tasks()}
+            self.after(0, lambda: self._apply_estimates(sizes))
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _apply_estimates(self, sizes: dict[str, int]) -> None:
+        for task_id, size in sizes.items():
+            label = self.task_size_labels.get(task_id)
+            if label is not None:
+                label.configure(text=f"{task_id}  ·  {utils.format_size(size)}")
+        self.clean_status.configure(text="ESTIMATION TERMINÉE.")
+
+    def _clean_selected(self) -> None:
+        if self.cleaning_running:
+            messagebox.showinfo("Occupé", "Nettoyage déjà en cours.")
+            return
+        selected = [task for task in cleaner.get_tasks() if self.cleaning_vars[task.id].get()]
+        if not selected:
+            messagebox.showinfo("Sélection", "Coche au moins une tâche.")
+            return
+        if messagebox.askyesno(
+            "Confirmer", f"{len(selected)} tâche(s). Caches uniquement, sécurité intacte."
+        ):
+            self._start_cleaning(selected)
+
+    def _start_cleaning(self, tasks: list[cleaner.CleaningTask]) -> None:
+        self.cleaning_running = True
+        self.clean_progress.set(0)
+        self.result_box.configure(state="normal")
+        self.result_box.delete("1.0", "end")
+        self.result_box.configure(state="disabled")
+
+        def worker() -> None:
+            def progress(index, total, text, fraction):
+                self.clean_queue.put(("progress", index, total, text, fraction))
+
+            results = cleaner.clean_tasks(tasks, progress_callback=progress)
+            self.clean_queue.put(
+                ("done", results,
+                 sum(item.freed_bytes for item in results),
+                 sum(item.deleted_count for item in results),
+                 sum(item.skipped_count for item in results))
+            )
+
+        threading.Thread(target=worker, daemon=True).start()
+        self.after(100, self._poll_cleaning)
+
+    def _poll_cleaning(self) -> None:
+        try:
+            while True:
+                message = self.clean_queue.get_nowait()
+                if message[0] == "progress":
+                    _, index, total, text, fraction = message
+                    self.clean_status.configure(text=f"{text.upper()}  {index}/{total}")
+                    self.clean_progress.set(fraction)
+                elif message[0] == "done":
+                    _, results, freed, deleted, skipped = message
+                    self._show_clean_results(results, freed, deleted, skipped)
+                    self.cleaning_running = False
+                    return
+        except queue.Empty:
+            pass
+        self.after(100, self._poll_cleaning)
+
+    def _show_clean_results(self, results, freed, deleted, skipped) -> None:
+        self.clean_progress.set(1.0)
+        self.clean_status.configure(text="TERMINÉ.")
+        lines = [
+            "================================================",
+            "  YOUSSEF TUTO14  ·  RAPPORT DE NETTOYAGE",
+            "================================================",
+            "",
+        ]
+        for item in results:
+            lines.append(f"• {item.task_name}  →  {utils.format_size(item.freed_bytes)}")
+            for error in item.errors:
+                lines.append(f"    ! {error}")
+        lines += [
+            "",
+            "------------------------------------------------",
+            f"LIBÉRÉ       : {utils.format_size(freed)}",
+            f"SUPPRIMÉS    : {deleted}",
+            f"IGNORÉS      : {skipped} (verrouillés)",
+            "",
+            "SÉCURITÉ WINDOWS : INTACTE",
+        ]
+        self.result_box.configure(state="normal")
+        self.result_box.delete("1.0", "end")
+        self.result_box.insert("1.0", "\n".join(lines))
+        self.result_box.configure(state="disabled")
+        log(f"Nettoyage : {utils.format_size(freed)} libérés")
+
+    # ==================================================================
+    # Démarrage
+    # ==================================================================
+    def _build_startup(self, parent: ctk.CTkFrame) -> None:
+        parent.grid_columnconfigure(0, weight=1)
+        parent.grid_rowconfigure(1, weight=1)
+        ctk.CTkLabel(
+            parent,
+            text="DÉSACTIVATION RÉVERSIBLE  ·  entrées de sécurité verrouillées",
+            font=FONT_SMALL, text_color=COLORS["text_muted"], anchor="w",
+        ).grid(row=0, column=0, sticky="ew", pady=(0, 10))
+        tabs = ctk.CTkTabview(
+            parent, fg_color=COLORS["panel"], corner_radius=14,
+            border_width=1, border_color=COLORS["border"],
+        )
+        tabs.grid(row=1, column=0, sticky="nsew")
+        for name, key in (("ACTIFS", "active"), ("DÉSACTIVÉS", "disabled")):
+            tab = tabs.add(name)
+            tab.grid_columnconfigure(0, weight=1)
+            tab.grid_rowconfigure(0, weight=1)
+            columns = [
+                {"key": "name", "label": "PROGRAMME"},
+                {"key": "location", "label": "EMPLACEMENT", "width": 160},
+                {"key": "state", "label": "ÉTAT", "width": 120},
+                {"key": "command", "label": "COMMANDE"},
+            ]
+            lists = ModernList(
+                tab, columns=columns, row_height=36, height=330,
+                on_select=lambda row, k=key: setattr(
+                    self, f"selected_{k}", row.get("_entry")
+                ),
+            )
+            lists.grid(row=0, column=0, sticky="nsew", padx=8, pady=8)
+            setattr(self, f"startup_list_{key}", lists)
+            toolbar = ctk.CTkFrame(tab, fg_color="transparent")
+            toolbar.grid(row=1, column=0, sticky="ew", padx=8, pady=(0, 8))
+            if key == "active":
+                ctk.CTkButton(
+                    toolbar, text="DÉSACTIVER", height=30, font=FONT_SMALL,
+                    fg_color=shade(COLORS["danger"], 0.2), text_color=COLORS["danger"],
+                    command=self._disable_startup,
+                ).pack(side="left", padx=(0, 6))
+            else:
+                ctk.CTkButton(
+                    toolbar, text="RESTAURER", height=30, font=FONT_SMALL,
+                    fg_color=shade(COLORS["green"], 0.2), text_color=COLORS["green"],
+                    command=self._restore_startup,
+                ).pack(side="left", padx=(0, 6))
+            ctk.CTkButton(
+                toolbar, text="ACTUALISER", height=30, font=FONT_SMALL,
+                fg_color=COLORS["panel_light"], command=self._refresh_startup,
+            ).pack(side="left")
+
+    def _refresh_startup(self) -> None:
+        try:
+            self.startup_entries = startup.list_entries()
+            self.disabled_entries = startup.list_disabled()
+
+            def rows(entries, active: bool) -> list[dict]:
+                return [
+                    {
+                        "name": entry.name,
+                        "location": entry.location,
+                        "state": "ACTIF" if active else "INACTIF",
+                        "command": entry.command[:90],
+                        "_entry": entry,
+                        "color": COLORS["green"] if active else COLORS["text_muted"],
+                    }
+                    for entry in entries
+                ]
+
+            self.startup_list_active.set_rows(rows(self.startup_entries, True))
+            self.startup_list_disabled.set_rows(rows(self.disabled_entries, False))
+        except Exception as exc:
+            log(f"Démarrage : {exc}", "WARNING")
+
+    def _disable_startup(self) -> None:
+        entry = self.selected_startup
+        if not entry:
+            messagebox.showinfo("Sélection", "Sélectionne une entrée active.")
+            return
+        if entry.protected:
+            messagebox.showwarning("Protégée", "Entrée de sécurité — refusé.")
+            return
+        if not messagebox.askyesno(
+            "Désactiver", f"Mettre « {entry.name} » en attente ?\nRestauration possible."
+        ):
+            return
+        ok, message = startup.disable(entry)
+        self._refresh_startup()
+        messagebox.showinfo("Résultat", ("OK — " if ok else "Échec — ") + message)
+
+    def _restore_startup(self) -> None:
+        entry = self.selected_disabled
+        if not entry:
+            messagebox.showinfo("Sélection", "Sélectionne une entrée désactivée.")
+            return
+        ok, message = startup.restore(entry)
+        self._refresh_startup()
+        messagebox.showinfo("Résultat", ("OK — " if ok else "Échec — ") + message)
+
+    # ==================================================================
+    # Journal / À propos
+    # ==================================================================
+    # ==================================================================
+    # Stockage
+    # ==================================================================
+    def _build_storage(self, parent: ctk.CTkFrame) -> None:
+        parent.grid_columnconfigure(0, weight=1)
+        parent.grid_rowconfigure(4, weight=1)
+
+        drives = ctk.CTkFrame(
+            parent, fg_color=COLORS["panel"], corner_radius=14,
+            border_width=1, border_color=COLORS["border"],
+        )
+        drives.grid(row=0, column=0, sticky="ew")
+        drives.grid_columnconfigure((0, 1, 2, 3), weight=1)
+        self.drive_cards: list[dict] = []
+        for index in range(4):
+            card = ctk.CTkFrame(drives, fg_color=COLORS["panel_light"], corner_radius=10)
+            card.grid(row=0, column=index, sticky="nsew", padx=8, pady=10)
+            name = ctk.CTkLabel(
+                card, text="—", font=FONT_SMALL,
+                text_color=COLORS["text_muted"], anchor="w",
+            )
+            name.pack(fill="x", padx=10, pady=(8, 2))
+            detail = ctk.CTkLabel(
+                card, text="—", font=("Cascadia Mono", 10),
+                text_color=COLORS["text"], anchor="w",
+            )
+            detail.pack(fill="x", padx=10)
+            bar = ctk.CTkProgressBar(
+                card, height=7, progress_color=COLORS["accent"],
+                fg_color=COLORS["border"],
+            )
+            bar.set(0)
+            bar.pack(fill="x", padx=10, pady=(6, 10))
+            self.drive_cards.append({"name": name, "detail": detail, "bar": bar})
+
+        toolbar = ctk.CTkFrame(parent, fg_color="transparent")
+        toolbar.grid(row=1, column=0, sticky="ew", pady=(12, 6))
+        for text, color, command in (
+            ("SCANNER MON PROFIL", COLORS["accent"], self._scan_user_profile),
+            ("CHOISIR UN DOSSIER", COLORS["green"], self._choose_scan_folder),
+            ("ARRÊTER", COLORS["danger"], self.storage_scanner.cancel),
+        ):
+            ctk.CTkButton(
+                toolbar, text=text, height=32, font=FONT_SMALL,
+                fg_color=shade(color, 0.16), text_color=color,
+                border_width=1, border_color=shade(color, 0.4), command=command,
+            ).pack(side="left", padx=(0, 8))
+        for text, command in (
+            ("OUVRIR", self._open_selected_file),
+            ("→ CORBEILLE", self._recycle_selected_file),
+        ):
+            ctk.CTkButton(
+                toolbar, text=text, height=32, font=FONT_SMALL,
+                fg_color=COLORS["panel_light"], command=command,
+            ).pack(side="right", padx=(6, 0))
+
+        self.storage_status = ctk.CTkLabel(
+            parent, text="Prêt. Sélectionne un dossier à analyser.",
+            font=FONT_SMALL, text_color=COLORS["text_muted"], anchor="w",
+        )
+        self.storage_status.grid(row=2, column=0, sticky="ew", pady=(0, 8))
+
+        lists = ctk.CTkFrame(parent, fg_color="transparent")
+        lists.grid(row=4, column=0, sticky="nsew")
+        lists.grid_columnconfigure((0, 1), weight=1)
+        lists.grid_rowconfigure(0, weight=1)
+
+        files_frame = ctk.CTkFrame(
+            lists, fg_color=COLORS["panel"], corner_radius=14,
+            border_width=1, border_color=COLORS["border"],
+        )
+        files_frame.grid(row=0, column=0, sticky="nsew")
+        files_frame.grid_columnconfigure(0, weight=1)
+        files_frame.grid_rowconfigure(1, weight=1)
+        ctk.CTkLabel(
+            files_frame, text="GROS FICHIERS (≥ 25 Mo)", font=FONT_H3,
+            text_color=COLORS["text"], anchor="w",
+        ).grid(row=0, column=0, sticky="ew", padx=14, pady=(12, 4))
+        self.file_list = ModernList(
+            files_frame,
+            columns=[
+                {"key": "name", "label": "FICHIER"},
+                {"key": "size", "label": "TAILLE", "width": 100},
+                {"key": "modified", "label": "MODIFIÉ", "width": 105},
+            ],
+            row_height=34, height=300,
+            on_select=lambda row: setattr(self, "selected_file", row.get("_path")),
+        )
+        self.file_list.grid(row=1, column=0, sticky="nsew", padx=6, pady=(0, 8))
+
+        folders_frame = ctk.CTkFrame(
+            lists, fg_color=COLORS["panel"], corner_radius=14,
+            border_width=1, border_color=COLORS["border"],
+        )
+        folders_frame.grid(row=0, column=1, sticky="nsew", padx=(10, 0))
+        folders_frame.grid_columnconfigure(0, weight=1)
+        folders_frame.grid_rowconfigure(1, weight=1)
+        ctk.CTkLabel(
+            folders_frame, text="DOSSIERS LES PLUS LOURDS", font=FONT_H3,
+            text_color=COLORS["text"], anchor="w",
+        ).grid(row=0, column=0, sticky="ew", padx=14, pady=(12, 4))
+        self.folder_list = ModernList(
+            folders_frame,
+            columns=[
+                {"key": "name", "label": "DOSSIER"},
+                {"key": "size", "label": "TAILLE", "width": 100},
+                {"key": "files", "label": "FICHIERS", "width": 80},
+            ],
+            row_height=34, height=300,
+            on_select=lambda row: setattr(self, "selected_folder", row.get("_path")),
+        )
+        self.folder_list.grid(row=1, column=0, sticky="nsew", padx=6, pady=(0, 8))
+
+    def _refresh_storage_ui(self) -> None:
+        if not hasattr(self, "drive_cards"):
+            return
+        snapshot = self.storage_scanner.snapshot()
+        for index, drive in enumerate(snapshot.drives[:4]):
+            card = self.drive_cards[index]
+            card["name"].configure(text=f"{drive['device']}  {drive['fstype']}")
+            card["detail"].configure(
+                text=(
+                    f"{drive['percent']:.0f}%  ·  "
+                    f"{utils.format_size(drive['free'])} libres"
+                )
+            )
+            card["bar"].set(max(0.0, min(1.0, drive["percent"] / 100)))
+        for card in self.drive_cards[len(snapshot.drives) :]:
+            card["name"].configure(text="—")
+            card["detail"].configure(text="—")
+            card["bar"].set(0)
+
+        files = [
+            {
+                "name": item["name"],
+                "size": utils.format_size(item["size"]),
+                "modified": item["modified"],
+                "_path": item["path"],
+            }
+            for item in snapshot.large_files[:120]
+        ]
+        folders = [
+            {
+                "name": item["name"],
+                "size": utils.format_size(item["size"]),
+                "files": str(item["files"]),
+                "_path": str(__import__("pathlib").Path(snapshot.root) / item["name"]),
+            }
+            for item in snapshot.folders
+        ]
+        self.file_list.set_rows(files)
+        self.folder_list.set_rows(folders)
+        self.storage_status.configure(
+            text=(
+                f"{'SCAN EN COURS' if snapshot.scanning else 'SCAN TERMINÉ'}  ·  "
+                f"{snapshot.scanned_files} fichiers  ·  "
+                f"{utils.format_size(snapshot.scanned_bytes)} analysés  ·  "
+                f"racine : {snapshot.root}"
+            )
+        )
+
+    def _scan_user_profile(self) -> None:
+        ok, message = self.storage_scanner.start_scan(str(__import__("pathlib").Path.home()))
+        if not ok:
+            messagebox.showinfo("Scan", message)
+
+    def _choose_scan_folder(self) -> None:
+        folder = filedialog.askdirectory(title="Dossier à analyser")
+        if folder:
+            ok, message = self.storage_scanner.start_scan(folder)
+            if not ok:
+                messagebox.showinfo("Scan", message)
+
+    def _open_selected_file(self) -> None:
+        path = self.selected_file or self.selected_folder
+        if not path:
+            messagebox.showinfo("Sélection", "Sélectionne un élément dans la liste.")
+            return
+        utils.open_in_explorer(path)
+
+    def _recycle_selected_file(self) -> None:
+        path = self.selected_file
+        if not path:
+            messagebox.showinfo(
+                "Sélection", "Sélectionne un FICHIER (les dossiers ne sont pas supprimés ici)."
+            )
+            return
+        if not messagebox.askyesno(
+            "Corbeille", f"Envoyer à la corbeille ?\n\n{path}\n\nOpération réversible."
+        ):
+            return
+        ok, message = storage.send_to_recycle_bin(path)
+        messagebox.showinfo("Résultat", ("OK — " if ok else "Échec — ") + message)
+        if ok:
+            self.selected_file = None
+            self._refresh_storage_ui()
+
+    # ==================================================================
+    # Widgets bureau
+    # ==================================================================
+    def _build_widgets(self, parent: ctk.CTkFrame) -> None:
+        parent.grid_columnconfigure(0, weight=1)
+        parent.grid_rowconfigure(3, weight=1)
+
+        intro = ctk.CTkFrame(
+            parent, fg_color=COLORS["panel"], corner_radius=14,
+            border_width=1, border_color=COLORS["border"],
+        )
+        intro.grid(row=0, column=0, sticky="ew")
+        ctk.CTkLabel(
+            intro,
+            text="CRÉE TES WIDGETS DE PERFORMANCE SUR LE BUREAU",
+            font=FONT_H2, text_color=COLORS["text"], anchor="w",
+        ).pack(anchor="w", padx=18, pady=(16, 4))
+        ctk.CTkLabel(
+            intro,
+            text=(
+                "Ils restent au-dessus des fenêtres, se déplacent par glisser-déposer "
+                "et se reconnectent automatiquement au prochain démarrage."
+            ),
+            font=FONT_SMALL, text_color=COLORS["text_muted"], anchor="w",
+        ).pack(anchor="w", padx=18, pady=(0, 14))
+
+        actions = ctk.CTkFrame(parent, fg_color="transparent")
+        actions.grid(row=1, column=0, sticky="ew", pady=12)
+        ctk.CTkButton(
+            actions, text="CRÉER UN WIDGET PERSONNALISÉ", height=38, font=FONT_BODY,
+            fg_color=COLORS["accent"], hover_color=COLORS["accent_hover"],
+            text_color=COLORS["bg"], command=self._create_widget_dialog,
+        ).pack(side="left", padx=(0, 8))
+        ctk.CTkButton(
+            actions, text="PRESET CPU + RAM", height=38, font=FONT_BODY,
+            fg_color=shade(COLORS["green"], 0.16), text_color=COLORS["green"],
+            border_width=1, border_color=shade(COLORS["green"], 0.4),
+            command=lambda: self.widget_manager.create({"metrics": ["cpu", "ram"]}),
+        ).pack(side="left", padx=(0, 8))
+        ctk.CTkButton(
+            actions, text="PRESET TOUT", height=38, font=FONT_BODY,
+            fg_color=shade(COLORS["purple"], 0.16), text_color=COLORS["purple"],
+            border_width=1, border_color=shade(COLORS["purple"], 0.4),
+            command=lambda: self.widget_manager.create(
+                {
+                    "metrics": ["cpu", "ram", "gpu", "net", "disk"],
+                    "style": "dashboard",
+                    "size": "Grand",
+                    "width": 290,
+                }
+            ),
+        ).pack(side="left", padx=(0, 8))
+        ctk.CTkButton(
+            actions, text="PLEIN ÉCRAN", height=38, font=FONT_BODY,
+            fg_color=shade(COLORS["pink"], 0.16), text_color=COLORS["pink"],
+            border_width=1, border_color=shade(COLORS["pink"], 0.4),
+            command=lambda: self.widget_manager.create(
+                {
+                    "metrics": ["cpu", "ram", "gpu", "net", "disk"],
+                    "style": "dashboard",
+                    "fullscreen": True,
+                    "opacity": 0.78,
+                }
+            ),
+        ).pack(side="left")
+
+        self.widgets_scroll = ctk.CTkScrollableFrame(
+            parent, fg_color=COLORS["panel"], corner_radius=14,
+            border_width=1, border_color=COLORS["border"],
+        )
+        self.widgets_scroll.grid(row=3, column=0, sticky="nsew")
+        self.widgets_scroll.grid_columnconfigure(0, weight=1)
+
+    def _refresh_widgets_ui(self) -> None:
+        if not hasattr(self, "widgets_scroll"):
+            return
+        for child in list(self.widgets_scroll.winfo_children()):
+            child.destroy()
+        rows = self.widget_manager.settings
+        if not rows:
+            ctk.CTkLabel(
+                self.widgets_scroll,
+                text="Aucun widget pour le moment. Crée-en un ci-dessus.",
+                font=FONT_SMALL, text_color=COLORS["text_muted"],
+            ).pack(pady=30)
+            return
+        for settings in rows:
+            row = ctk.CTkFrame(
+                self.widgets_scroll, fg_color=COLORS["panel_light"], corner_radius=10
+            )
+            row.pack(fill="x", padx=8, pady=4)
+            row.grid_columnconfigure(0, weight=1)
+            metrics = ", ".join(
+                desktop_widgets.METRICS[key]["label"]
+                for key in settings.get("metrics", [])
+                if key in desktop_widgets.METRICS
+            )
+            state = []
+            if settings.get("locked"):
+                state.append("VERROUILLÉ")
+            if settings.get("hidden"):
+                state.append("INVISIBLE")
+            if settings.get("fullscreen"):
+                state.append("PLEIN ÉCRAN")
+            ctk.CTkLabel(
+                row,
+                text=f"{metrics or '—'}   ·   {settings.get('style', 'compact').upper()}"
+                + (f"   ·   {' / '.join(state)}" if state else ""),
+                font=FONT_BODY, text_color=COLORS["text"], anchor="w",
+            ).grid(row=0, column=0, sticky="w", padx=14, pady=(8, 2))
+
+            actions = ctk.CTkFrame(row, fg_color="transparent")
+            actions.grid(row=1, column=0, sticky="ew", padx=10, pady=(0, 8))
+            widget_id = settings.get("id")
+            for text, action, color in (
+                ("LOCK", "lock", COLORS["accent"]),
+                ("HIDE", "hide", COLORS["green"]),
+                ("STYLE", "style", COLORS["purple"]),
+                ("TAILLE", "size", COLORS["orange"]),
+                ("PLEIN ÉCRAN", "full", COLORS["pink"]),
+                ("SUPPRIMER", "delete", COLORS["danger"]),
+            ):
+                ctk.CTkButton(
+                    actions, text=text, height=24, font=FONT_SMALL,
+                    fg_color=shade(color, 0.14), text_color=color,
+                    command=lambda item=widget_id, act=action: self._widget_action(item, act),
+                ).pack(side="left", padx=(0, 5))
+
+    def _widget_action(self, widget_id: str | None, action: str) -> None:
+        widget = self.widget_manager.widgets.get(widget_id)
+        if widget is None:
+            self._refresh_widgets_ui()
+            return
+        if action == "lock":
+            widget.toggle_lock()
+        elif action == "hide":
+            widget.toggle_hidden()
+        elif action == "style":
+            widget.set_style(
+                "dashboard" if widget.settings.get("style") == "compact" else "compact"
+            )
+        elif action == "size":
+            sizes = list(desktop_widgets.SIZES)
+            current = widget.settings.get("size", "Moyen")
+            widget.set_size(sizes[(sizes.index(current) + 1) % len(sizes)])
+        elif action == "full":
+            widget.set_size("Moyen" if widget.settings.get("fullscreen") else "Plein écran")
+        elif action == "delete":
+            widget.close()
+        self._refresh_widgets_ui()
+
+    def _remove_widget(self, settings: dict) -> None:
+        widget_id = settings.get("id")
+        widget = self.widget_manager.widgets.get(widget_id)
+        if widget:
+            try:
+                widget.destroy()
+            except Exception:
+                pass
+        self.widget_manager.remove(widget_id, save=True)
+        self._refresh_widgets_ui()
+
+    def _create_widget_dialog(self) -> None:
+        window = ctk.CTkToplevel(self)
+        window.title("Nouveau widget — Youssef Tuto14")
+        window.geometry("440x610")
+        window.transient(self)
+        window.grab_set()
+
+        ctk.CTkLabel(
+            window, text="CONFIGURER LE WIDGET", font=FONT_H2,
+            text_color=COLORS["text"],
+        ).pack(pady=(20, 4))
+        ctk.CTkLabel(
+            window, text="Choisis les métriques à afficher.",
+            font=FONT_SMALL, text_color=COLORS["text_muted"],
+        ).pack(pady=(0, 14))
+
+        variables: dict[str, ctk.BooleanVar] = {}
+        for key, spec in desktop_widgets.METRICS.items():
+            variables[key] = ctk.BooleanVar(value=key in ("cpu", "ram"))
+            ctk.CTkCheckBox(
+                window, text=f"{spec['label']}", variable=variables[key],
+                font=FONT_BODY, fg_color=spec["color"],
+                checkbox_width=16, checkbox_height=16,
+            ).pack(anchor="w", padx=40, pady=4)
+
+        ctk.CTkLabel(
+            window, text="INTERFACE", font=FONT_SMALL,
+            text_color=COLORS["text_muted"], anchor="w",
+        ).pack(fill="x", padx=40, pady=(14, 2))
+        style_var = ctk.StringVar(value="compact")
+        ctk.CTkOptionMenu(
+            window, variable=style_var, values=["compact", "dashboard"]
+        ).pack(fill="x", padx=40)
+
+        ctk.CTkLabel(
+            window, text="TAILLE", font=FONT_SMALL,
+            text_color=COLORS["text_muted"], anchor="w",
+        ).pack(fill="x", padx=40, pady=(10, 2))
+        size_var = ctk.StringVar(value="Moyen")
+        ctk.CTkOptionMenu(
+            window, variable=size_var,
+            values=list(desktop_widgets.SIZES) + ["Plein écran"],
+        ).pack(fill="x", padx=40)
+
+        ctk.CTkLabel(
+            window, text="OPACITÉ", font=FONT_SMALL,
+            text_color=COLORS["text_muted"], anchor="w",
+        ).pack(fill="x", padx=40, pady=(14, 2))
+        opacity = ctk.CTkSlider(window, from_=0.45, to=1.0, number_of_steps=11)
+        opacity.set(0.92)
+        opacity.pack(fill="x", padx=40)
+
+        ctk.CTkLabel(
+            window, text="LARGEUR", font=FONT_SMALL,
+            text_color=COLORS["text_muted"], anchor="w",
+        ).pack(fill="x", padx=40, pady=(12, 2))
+        width = ctk.CTkSlider(window, from_=170, to=300, number_of_steps=13)
+        width.set(210)
+        width.pack(fill="x", padx=40)
+
+        def create() -> None:
+            selected = [key for key, variable in variables.items() if variable.get()]
+            if not selected:
+                messagebox.showinfo("Sélection", "Choisis au moins une métrique.", parent=window)
+                return
+            size_name = size_var.get()
+            extra = (
+                {"fullscreen": True}
+                if size_name == "Plein écran"
+                else {
+                    "size": size_name,
+                    "width": desktop_widgets.SIZES.get(size_name, desktop_widgets.SIZES["Moyen"])["width"],
+                }
+            )
+            self.widget_manager.create(
+                {
+                    "metrics": selected,
+                    "style": style_var.get(),
+                    "opacity": round(float(opacity.get()), 2),
+                    **extra,
+                }
+            )
+            window.grab_release()
+            window.destroy()
+            self._refresh_widgets_ui()
+
+        ctk.CTkButton(
+            window, text="CRÉER LE WIDGET", height=40, font=FONT_BODY,
+            fg_color=COLORS["accent"], text_color=COLORS["bg"], command=create,
+        ).pack(fill="x", padx=40, pady=(22, 20))
+
+    def _build_log(self, parent: ctk.CTkFrame) -> None:
+        parent.grid_columnconfigure(0, weight=1)
+        parent.grid_rowconfigure(1, weight=1)
+        toolbar = ctk.CTkFrame(parent, fg_color="transparent")
+        toolbar.grid(row=0, column=0, sticky="ew", pady=(0, 10))
+        ctk.CTkButton(
+            toolbar, text="ACTUALISER", height=32, font=FONT_SMALL,
+            fg_color=COLORS["panel_light"], command=self._refresh_log,
+        ).pack(side="left", padx=(0, 6))
+        ctk.CTkButton(
+            toolbar, text="OUVRIR LE DOSSIER", height=32, font=FONT_SMALL,
+            fg_color=COLORS["panel_light"],
+            command=lambda: utils.open_in_explorer(config.APP_DATA),
+        ).pack(side="left")
+        self.log_box = ctk.CTkTextbox(
+            parent, font=FONT_MONO, fg_color=COLORS["bg"], text_color=COLORS["text_muted"]
+        )
+        self.log_box.grid(row=1, column=0, sticky="nsew")
+
+    def _refresh_log(self) -> None:
+        self.log_box.configure(state="normal")
+        self.log_box.delete("1.0", "end")
+        self.log_box.insert("1.0", utils.read_log())
+        self.log_box.configure(state="disabled")
+
+    def _build_about(self, parent: ctk.CTkFrame) -> None:
+        parent.grid_columnconfigure(0, weight=1)
+        card = ctk.CTkFrame(
+            parent, fg_color=COLORS["panel"], corner_radius=20,
+            border_width=1, border_color=COLORS["border"],
+        )
+        card.grid(row=0, column=0, sticky="nsew", padx=60, pady=24)
+        card.grid_columnconfigure(0, weight=1)
+        ctk.CTkLabel(
+            card, text="YT", font=("Cascadia Mono", 42, "bold"),
+            text_color=COLORS["accent"],
+        ).pack(pady=(30, 6))
+        ctk.CTkLabel(
+            card, text="YOUSSEF TUTO14", font=("Segoe UI", 24, "bold"),
+            text_color=COLORS["text"],
+        ).pack()
+        ctk.CTkLabel(
+            card, text=APP_TAGLINE, font=("Cascadia Mono", 12),
+            text_color=shade(COLORS["accent"], 0.8),
+        ).pack(pady=(2, 4))
+        ctk.CTkLabel(
+            card, text=f"BUILD {VERSION}  ·  GEEK EDITION", font=("Cascadia Mono", 10),
+            text_color=COLORS["text_muted"],
+        ).pack(pady=(0, 12))
+        ctk.CTkButton(
+            card,
+            text="VÉRIFIER LES MISES À JOUR",
+            font=("Segoe UI", 12, "bold"),
+            fg_color=COLORS["accent"],
+            hover_color=COLORS["accent_hover"],
+            text_color="#FFFFFF",
+            height=36,
+            corner_radius=12,
+            command=self._check_updates,
+        ).pack(pady=(0, 16))
+        for fact in (
+            "Télémétrie temps réel : CPU · RAM · GPU · Réseau · Disque",
+            f"{len(cleaner.get_tasks())} modules de nettoyage certifiés sûrs",
+            "Analyse du stockage + widgets bureau persistants",
+            "Windows 10 / 11  ·  moteur de monitoring séparé",
+        ):
+            ctk.CTkLabel(
+                card, text=fact, font=FONT_BODY, text_color=COLORS["text_muted"]
+            ).pack(pady=2)
+        ctk.CTkLabel(
+            card, text="ENGAGEMENTS", font=FONT_H2, text_color=COLORS["text"]
+        ).pack(pady=(24, 10))
+        for item in (
+            "Zéro fichier système modifié.",
+            "Defender, antivirus et pare-feu jamais touchés.",
+            "Processus critiques et sécurité protégés.",
+            "Tes applications protégées jamais fermées.",
+            "Démarrage réversible, journal complet.",
+        ):
+            ctk.CTkLabel(
+                card, text=f"−  {item}", font=FONT_BODY,
+                text_color=COLORS["text"], anchor="w",
+            ).pack(fill="x", padx=80, pady=3)
+        ctk.CTkLabel(
+            card, text="FLUIDE. PROPRE. SÉCURISÉ.  —  YOUSSEF",
+            font=("Cascadia Mono", 11), text_color=COLORS["accent"],
+        ).pack(pady=(24, 28))
+
+    def _check_updates(self) -> None:
+        """Vérification GitHub en arrière-plan (l'UI reste fluide)."""
+        def worker() -> None:
+            release = updater.check_latest()
+            self.after(0, lambda: self._offer_update(release))
+
+        threading.Thread(target=worker, daemon=True, name="yt14-updater").start()
+
+    def _offer_update(self, release: dict | None) -> None:
+        if not release:
+            messagebox.showinfo(
+                "Mises à jour", "Tu es à jour. Aucune nouvelle version disponible.",
+                parent=self,
+            )
+            return
+        notes = release.get("notes") or "Nouvelle version disponible."
+        question = (
+            f"Version {release['version']} disponible.\n\n"
+            f"{notes[:700]}\n\n"
+            "L'installateur sera téléchargé puis lancé avec ton accord (UAC). "
+            "Tes réglages et applications protégées seront conservés.\n\n"
+            "Installer maintenant ?"
+        )
+        if not messagebox.askyesno("Mise à jour disponible", question, parent=self):
+            return
+
+        def worker() -> None:
+            try:
+                path = updater.download_release(release)
+                self.after(0, lambda: self._launch_update(path))
+            except Exception as exc:
+                self.after(
+                    0,
+                    lambda: messagebox.showerror(
+                        "Mise à jour", f"Téléchargement refusé : {exc}", parent=self,
+                    ),
+                )
+
+        threading.Thread(target=worker, daemon=True, name="yt14-download").start()
+
+    def _launch_update(self, path: Path) -> None:
+        if updater.launch_installer(path):
+            messagebox.showinfo(
+                "Mise à jour", "Installation lancée. L'application va se fermer.",
+                parent=self,
+            )
+            self.after(300, self.destroy)
+        else:
+            messagebox.showerror(
+                "Mise à jour",
+                f"Impossible de lancer l'installation.\nFichier : {path}",
+                parent=self,
+            )
+
+
+def run() -> None:
+    app = YoussefTuto14App()
+    app.mainloop()

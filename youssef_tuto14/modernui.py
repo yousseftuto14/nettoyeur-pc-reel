@@ -1,0 +1,510 @@
+"""Widgets dessinés sur mesure — rendu néon premium, sans widget natif daté."""
+
+from __future__ import annotations
+
+import math
+from collections import deque
+
+import customtkinter as ctk
+import tkinter as tk
+
+from .config import COLORS
+
+FONT_MONO = ("Cascadia Mono", 10)
+FONT_MONO_BIG = ("Cascadia Mono", 21, "bold")
+FONT_UI = ("Segoe UI", 12)
+FONT_UI_BOLD = ("Segoe UI", 13, "bold")
+FONT_TINY = ("Segoe UI", 10)
+
+# ---------------------------------------------------------------------------
+# Gestion centralisée des redessins.
+# Pendant un redimensionnement, on suspend TOUS les canvas : Windows gère le
+# déplacement des pixels (GPU/DWM) et l'interface ne sature pas le processeur.
+# ---------------------------------------------------------------------------
+PAINT_PAUSED = False
+_pending_paints: dict[int, str] = {}
+
+
+def schedule_paint(widget, method, delay: int = 90) -> None:
+    """Regroupe les demandes de redessin et ignore celles pendant un resize."""
+    key = id(widget)
+    previous = _pending_paints.pop(key, None)
+    if previous:
+        try:
+            widget.after_cancel(previous)
+        except Exception:
+            pass
+
+    def run() -> None:
+        _pending_paints.pop(key, None)
+        if PAINT_PAUSED:
+            return
+        try:
+            method()
+        except Exception:
+            pass
+
+    try:
+        _pending_paints[key] = widget.after(delay, run)
+    except Exception:
+        pass
+
+
+def shade(hex_color: str, factor: float) -> str:
+    value = hex_color.lstrip("#")
+    try:
+        channels = [int(value[i : i + 2], 16) for i in (0, 2, 4)]
+    except ValueError:
+        return COLORS["panel_light"]
+    return "#" + "".join(
+        f"{max(0, min(255, int(channel * factor))):02x}" for channel in channels
+    )
+
+
+def round_rect(
+    canvas: tk.Canvas,
+    x1: float, y1: float, x2: float, y2: float,
+    radius: float = 10,
+    fill: str | None = None,
+    outline: str | None = None,
+    width: int = 1,
+) -> None:
+    """Rectangle arrondi dessiné à la main (le Canvas natif n'en a pas)."""
+    points: list[tuple[float, float]] = []
+    corners = (
+        (x2 - radius, y1 + radius, -90),
+        (x2 - radius, y2 - radius, 0),
+        (x1 + radius, y2 - radius, 90),
+        (x1 + radius, y1 + radius, 180),
+    )
+    for cx, cy, start in corners:
+        for step in range(4):
+            angle = math.radians(start + step * 30)
+            points.append((cx + radius * math.cos(angle), cy + radius * math.sin(angle)))
+    if fill:
+        canvas.create_polygon(points, fill=fill, outline="", smooth=True)
+    if outline:
+        canvas.create_line(points + [points[0]], fill=outline, width=width, smooth=True)
+
+
+class GradientStrip(ctk.CTkFrame):
+    """Fine barre de dégradé en tête de carte."""
+
+    def __init__(self, master, color: str, height: int = 3) -> None:
+        super().__init__(master, fg_color=COLORS["panel"], height=height)
+        self.canvas = tk.Canvas(
+            self, height=height, bg=COLORS["panel"], highlightthickness=0, bd=0
+        )
+        self.canvas.pack(fill="x")
+        self.color = color
+        self.bind("<Configure>", lambda _event: schedule_paint(self, self._paint, 120))
+
+    def _paint(self) -> None:
+        self.canvas.delete("all")
+        width = max(10, self.canvas.winfo_width())
+        steps = 40
+        for index in range(steps):
+            x = index * width / steps
+            factor = 0.25 + 0.75 * (index / steps)
+            self.canvas.create_rectangle(
+                x, 0, x + width / steps + 1, 4,
+                fill=shade(self.color, factor), outline="",
+            )
+
+
+class NeonGauge(ctk.CTkFrame):
+    """Jauge circulaire 270° avec interpolation animée."""
+
+    def __init__(
+        self, master, color: str, size: int = 132, suffix: str = "%"
+    ) -> None:
+        super().__init__(master, fg_color=COLORS["panel"])
+        self.color = color
+        self.size = size
+        self.suffix = suffix
+        self.target = 0.0
+        self.current = 0.0
+        self.available = True
+        self.canvas = tk.Canvas(
+            self, width=size, height=size, bg=COLORS["panel"],
+            highlightthickness=0, bd=0,
+        )
+        self.canvas.pack()
+        self._paint()
+
+    def set_target(self, value: float | None, available: bool = True) -> None:
+        self.available = available
+        self.target = 0.0 if value is None else max(0.0, min(100.0, float(value)))
+
+    def tick(self) -> None:
+        delta = self.target - self.current
+        if abs(delta) < 0.15:
+            self.current = self.target
+        else:
+            self.current += delta * 0.18
+        self._paint()
+
+    def _paint(self) -> None:
+        if PAINT_PAUSED:
+            return
+        canvas = self.canvas
+        canvas.delete("all")
+        size = self.size
+        box = (8, 8, size - 8, size - 8)
+        # halo néon
+        for width, factor in ((16, 0.10), (12, 0.16)):
+            canvas.create_arc(
+                *box, start=135, extent=-(self.current / 100) * 270,
+                style="arc", width=width, outline=shade(self.color, factor),
+            )
+        canvas.create_arc(
+            *box, start=135, extent=-270, style="arc", width=8,
+            outline=shade(self.color, 0.16),
+        )
+        canvas.create_arc(
+            *box, start=135, extent=-(self.current / 100) * 270,
+            style="arc", width=8, outline=self.color,
+        )
+        text = "—" if not self.available else f"{self.current:.0f}{self.suffix}"
+        canvas.create_text(
+            size / 2, size / 2 - 4, text=text,
+            font=FONT_MONO_BIG, fill=COLORS["text"] if self.available else COLORS["text_muted"],
+        )
+
+
+class MiniChart(ctk.CTkFrame):
+    """Courbe remplie avec point lumineux en fin de série."""
+
+    def __init__(
+        self, master, color: str, height: int = 54, max_value: float = 100.0,
+        bg: str | None = None,
+    ) -> None:
+        background = bg or COLORS["panel"]
+        super().__init__(master, fg_color=background, corner_radius=8)
+        self.color = color
+        self.max_value = max_value
+        self.data: deque[float] = deque([0.0] * 48, maxlen=48)
+        self.canvas = tk.Canvas(
+            self, height=height, bg=background, highlightthickness=0, bd=0
+        )
+        self.canvas.pack(fill="x", expand=True)
+        self.bind("<Configure>", lambda _event: schedule_paint(self, self._paint, 120))
+
+    def push(self, value: float) -> None:
+        self.data.append(float(value))
+        schedule_paint(self, self._paint, 90)
+
+    def _paint(self) -> None:
+        canvas = self.canvas
+        canvas.delete("all")
+        width = max(20, canvas.winfo_width())
+        height = max(18, canvas.winfo_height())
+        for fraction in (0.33, 0.66):
+            canvas.create_line(
+                0, height * fraction, width, height * fraction,
+                fill=shade(COLORS["border"], 1.25), width=1,
+            )
+        points = []
+        for index, value in enumerate(self.data):
+            x = index / (len(self.data) - 1) * width
+            y = height - 3 - min(1.0, max(0.0, value / self.max_value)) * (height - 9)
+            points.append((x, y))
+        coords = [coordinate for point in points for coordinate in point]
+        if len(coords) >= 4:
+            canvas.create_polygon(
+                [points[0][0], height] + coords + [points[-1][0], height],
+                fill=shade(self.color, 0.16), outline="", smooth=True,
+            )
+            canvas.create_line(coords, fill=shade(self.color, 0.45), width=5, smooth=True)
+            canvas.create_line(coords, fill=self.color, width=2, smooth=True)
+        last_x, last_y = points[-1]
+        canvas.create_oval(
+            last_x - 5, last_y - 5, last_x + 5, last_y + 5,
+            fill=shade(self.color, 0.25), outline="",
+        )
+        canvas.create_oval(
+            last_x - 2.5, last_y - 2.5, last_x + 2.5, last_y + 2.5,
+            fill=self.color, outline="",
+        )
+
+
+class ModernList(ctk.CTkFrame):
+    """Liste scrollable dessinée sur Canvas : lignes arrondies, barres, survol."""
+
+    def __init__(
+        self,
+        master,
+        columns: list[dict],
+        row_height: int = 38,
+        height: int = 320,
+        on_select=None,
+        on_double=None,
+    ) -> None:
+        super().__init__(master, fg_color=COLORS["panel"], corner_radius=12)
+        self.columns = columns
+        self.row_height = row_height
+        self.rows: list[dict] = []
+        self.show_header = True
+        self.selected: int | None = None
+        self.hovered: int | None = None
+        self.on_select = on_select
+        self.on_double = on_double
+
+        self.canvas = tk.Canvas(
+            self, height=height, bg=COLORS["panel"], highlightthickness=0, bd=0
+        )
+        self.scrollbar = ctk.CTkScrollbar(
+            self, orientation="vertical", command=self.canvas.yview,
+            width=8, fg_color=COLORS["panel"], button_color=COLORS["border"],
+            button_hover_color=shade(COLORS["accent"], 0.7),
+        )
+        self.canvas.configure(yscrollcommand=self.scrollbar.set)
+        self.canvas.pack(side="left", fill="both", expand=True, padx=(10, 0), pady=10)
+        self.scrollbar.pack(side="right", fill="y", pady=10, padx=(4, 8))
+
+        self.canvas.bind("<Configure>", lambda _event: schedule_paint(self, self._paint, 120))
+        self.canvas.bind("<MouseWheel>", self._on_wheel)
+        self.canvas.bind("<ButtonPress-1>", self._on_click)
+        self.canvas.bind("<Double-Button-1>", self._on_double)
+        self.canvas.bind("<Motion>", self._on_motion)
+        self.canvas.bind("<Leave>", lambda _event: self._clear_hover())
+
+    # ------------------------------------------------------------------
+    def set_rows(self, rows: list[dict]) -> None:
+        self.rows = rows
+        if self.selected is not None and self.selected >= len(rows):
+            self.selected = None
+        schedule_paint(self, self._paint, 45)
+
+    def _index_at(self, event) -> int | None:
+        offset = 30 if self.show_header else 4
+        y = self.canvas.canvasy(event.y) - offset
+        if y < 0:
+            return None
+        index = int(y // self.row_height)
+        return index if 0 <= index < len(self.rows) else None
+
+    def _on_wheel(self, event) -> None:
+        self.canvas.yview_scroll(int(-1 * (event.delta / 120)), "units")
+
+    def _on_click(self, event) -> None:
+        index = self._index_at(event)
+        self.selected = index
+        schedule_paint(self, self._paint, 25)
+        if self.on_select and index is not None:
+            self.on_select(self.rows[index])
+
+    def _on_double(self, event) -> None:
+        index = self._index_at(event)
+        if self.on_double and index is not None:
+            self.on_double(self.rows[index])
+
+    def _on_motion(self, event) -> None:
+        index = self._index_at(event)
+        if index != self.hovered:
+            self.hovered = index
+            schedule_paint(self, self._paint, 60)
+
+    def _clear_hover(self) -> None:
+        if self.hovered is not None:
+            self.hovered = None
+            schedule_paint(self, self._paint, 60)
+
+    # ------------------------------------------------------------------
+    def _paint(self) -> None:
+        canvas = self.canvas
+        canvas.delete("all")
+        width = max(60, canvas.winfo_width())
+
+        # Largeurs : proportionnelles sauf largeur fixe explicite
+        explicit = sum(column.get("width", 0) for column in self.columns)
+        remaining = max(40, width - 16 - explicit)
+        flexible = sum(1 for column in self.columns if not column.get("width"))
+        flex_width = remaining / max(1, flexible)
+        layout: list[tuple[dict, float, float]] = []
+        cursor = 12.0
+        for column in self.columns:
+            column_width = column.get("width") or flex_width
+            layout.append((column, cursor, column_width))
+            cursor += column_width
+
+        offset = 30 if self.show_header else 4
+        total_height = offset + len(self.rows) * self.row_height + 10
+        canvas.configure(scrollregion=(0, 0, width, total_height))
+
+        if self.show_header:
+            for column, x, column_width in layout:
+                canvas.create_text(
+                    x, 14, text=str(column.get("label", "")).upper(),
+                    anchor="w", fill=COLORS["text_muted"], font=FONT_TINY,
+                )
+            canvas.create_line(8, 27, width - 8, 27, fill=COLORS["border"], width=1)
+
+        top_fraction, bottom_fraction = canvas.yview()
+        start = max(0, int(top_fraction * len(self.rows)) - 1)
+        end = min(len(self.rows), int(bottom_fraction * len(self.rows)) + 2)
+
+        for index in range(start, end):
+            row = self.rows[index]
+            y1 = offset + index * self.row_height
+            y2 = y1 + self.row_height - 4
+            if index == self.selected:
+                background = shade(COLORS["accent"], 0.20)
+                border = COLORS["accent"]
+            elif index == self.hovered:
+                background = shade(COLORS["border"], 1.2)
+                border = shade(COLORS["border"], 1.5)
+            else:
+                background = COLORS["panel_light"] if index % 2 == 0 else COLORS["panel"]
+                border = None
+            if index == self.selected or index == self.hovered:
+                round_rect(canvas, 2, y1, width - 2, y2, radius=8,
+                           fill=background, outline=border, width=1)
+            else:
+                canvas.create_rectangle(
+                    2, y1, width - 2, y2, fill=background, outline=""
+                )
+
+            for column, x, column_width in layout:
+                key = column["key"]
+                value = row.get(key, "")
+                kind = column.get("kind", "text")
+                center_y = (y1 + y2) / 2
+                if kind == "text":
+                    color = column.get("color", COLORS["text"])
+                    if isinstance(color, str) and color.startswith("dynamic"):
+                        color = row.get("color", COLORS["text"])
+                    canvas.create_text(
+                        x, center_y, text=str(value), anchor="w",
+                        fill=color, font=column.get("font", FONT_UI),
+                    )
+                elif kind == "bar":
+                    maximum = max(1.0, float(column.get("max", 100)))
+                    fraction = min(1.0, max(0.0, float(value) / maximum))
+                    bar_width = max(20, column_width - 16)
+                    canvas.create_rectangle(
+                        x, center_y - 4, x + bar_width, center_y + 4,
+                        fill=shade(COLORS["border"], 1.05), outline="",
+                    )
+                    if fraction > 0:
+                        canvas.create_rectangle(
+                            x, center_y - 4, x + bar_width * fraction, center_y + 4,
+                            fill=column.get("color", COLORS["accent"]), outline="",
+                        )
+                    canvas.create_text(
+                        x + bar_width + 6, center_y,
+                        text=column.get("suffix", ""),
+                        anchor="w", fill=COLORS["text_muted"], font=FONT_TINY,
+                    )
+                elif kind == "dot":
+                    color = value if isinstance(value, str) else COLORS["green"]
+                    canvas.create_oval(
+                        x + 2, center_y - 4, x + 10, center_y + 4,
+                        fill=color, outline="",
+                    )
+
+
+class NetworkCard(ctk.CTkFrame):
+    """Carte réseau : débit descendant / montant + courbes + infos Wi-Fi."""
+
+    def __init__(self, master) -> None:
+        super().__init__(
+            master, fg_color=COLORS["panel"], corner_radius=16,
+            border_width=1, border_color=COLORS["border"],
+        )
+        self.grid_columnconfigure(0, weight=1)
+        GradientStrip(self, COLORS["green"]).grid(
+            row=0, column=0, sticky="ew", padx=14, pady=(0, 10)
+        )
+        header = ctk.CTkFrame(self, fg_color="transparent")
+        header.grid(row=1, column=0, sticky="ew", padx=16)
+        ctk.CTkLabel(
+            header, text="RÉSEAU / WI-FI", font=FONT_UI_BOLD,
+            text_color=COLORS["text_muted"], anchor="w",
+        ).pack(side="left")
+        self.ssid = ctk.CTkLabel(
+            header, text="—", font=FONT_TINY, text_color=COLORS["accent"]
+        )
+        self.ssid.pack(side="right")
+
+        speeds = ctk.CTkFrame(self, fg_color="transparent")
+        speeds.grid(row=2, column=0, sticky="ew", padx=16, pady=(8, 0))
+        speeds.grid_columnconfigure((0, 1), weight=1)
+        self.down = ctk.CTkLabel(
+            speeds, text="↓ 0 o/s", font=FONT_MONO,
+            text_color=COLORS["green"], anchor="w",
+        )
+        self.down.grid(row=0, column=0, sticky="w")
+        self.up = ctk.CTkLabel(
+            speeds, text="↑ 0 o/s", font=FONT_MONO,
+            text_color=COLORS["purple"], anchor="w",
+        )
+        self.up.grid(row=0, column=1, sticky="w")
+
+        self.down_chart = MiniChart(self, color=COLORS["green"], height=42, max_value=2_000_000)
+        self.down_chart.grid(row=3, column=0, sticky="ew", padx=16, pady=(8, 0))
+        self.up_chart = MiniChart(self, color=COLORS["purple"], height=42, max_value=2_000_000)
+        self.up_chart.grid(row=4, column=0, sticky="ew", padx=16, pady=(4, 8))
+        self.info = ctk.CTkLabel(
+            self, text="—", font=FONT_TINY,
+            text_color=COLORS["text_muted"], anchor="w",
+        )
+        self.info.grid(row=5, column=0, sticky="ew", padx=16, pady=(0, 14))
+
+    def update(self, data: dict) -> None:
+        from .utils import format_size
+
+        self.ssid.configure(text=str(data.get("net_ssid", "—"))[:24])
+        self.down.configure(text=f"↓  {format_size(data.get('net_down', 0))}/s")
+        self.up.configure(text=f"↑  {format_size(data.get('net_up', 0))}/s")
+        self.down_chart.push(float(data.get("net_down", 0)))
+        self.up_chart.push(float(data.get("net_up", 0)))
+        signal = data.get("net_signal")
+        self.info.configure(
+            text=(
+                f"Signal {signal} %   •   {data.get('net_interface', '—')}   •   "
+                f"total {format_size(data.get('net_total_down', 0))}"
+            )
+            if signal is not None
+            else f"{data.get('net_interface', '—')}   •   total {format_size(data.get('net_total_down', 0))}"
+        )
+
+
+class StatCard(ctk.CTkFrame):
+    """Carte métrique avec bande dégradée, jauge animée et courbe."""
+
+    def __init__(
+        self, master, title: str, color: str, detail: str = "", suffix: str = "%"
+    ) -> None:
+        super().__init__(
+            master, fg_color=COLORS["panel"], corner_radius=16,
+            border_width=1, border_color=COLORS["border"],
+        )
+        self.color = color
+        self.grid_columnconfigure(1, weight=1)
+        GradientStrip(self, color).grid(
+            row=0, column=0, columnspan=2, sticky="ew", padx=14, pady=(0, 10)
+        )
+        ctk.CTkLabel(
+            self, text=title.upper(), font=FONT_UI_BOLD,
+            text_color=COLORS["text_muted"], anchor="w",
+        ).grid(row=1, column=0, columnspan=2, sticky="ew", padx=16)
+
+        self.gauge = NeonGauge(self, color=color, size=132, suffix=suffix)
+        self.gauge.grid(row=2, column=0, padx=(12, 2), pady=10)
+
+        side = ctk.CTkFrame(self, fg_color="transparent")
+        side.grid(row=2, column=1, sticky="nsew", padx=(2, 14), pady=10)
+        side.grid_columnconfigure(0, weight=1)
+        self.detail = ctk.CTkLabel(
+            side, text=detail, font=FONT_TINY,
+            text_color=COLORS["text_muted"], anchor="w", justify="left", wraplength=180,
+        )
+        self.detail.grid(row=0, column=0, sticky="nw")
+        self.chart = MiniChart(side, color=color, height=52)
+        self.chart.grid(row=1, column=0, sticky="ew", pady=(8, 0))
+
+    def update(self, value: float | None, detail: str, available: bool = True) -> None:
+        self.gauge.set_target(value, available)
+        self.detail.configure(text=detail)
+        self.chart.push(0.0 if value is None else value)
