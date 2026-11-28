@@ -1,3 +1,50 @@
+# 🛡️ Nettoyeur PC Réel
+
+**Nettoyeur PC Réel** est un utilitaire Windows open source de nettoyage, monitoring et optimisation système. Anciennement appelé *Youssef Tuto14*, le projet conserve le nom de fichier historique `YoussefTuto14-Setup-*.exe` afin que les liens de téléchargement existants restent valides.
+
+## ✨ Fonctionnalités principales
+
+- Analyse du stockage et détection des doublons par taille puis empreinte SHA-256.
+- Nettoyage des fichiers temporaires, caches et résidus, avec résumé avant suppression.
+- Monitoring des processus, CPU, GPU, réseau et batterie.
+- Widgets bureau et tableau de bord moderne.
+- Mise à jour automatique depuis GitHub Releases, avec vérification de taille et de signature.
+- Journal des nettoyages et historique des versions installées.
+
+## ⬇️ Téléchargement
+
+La dernière version stable est la **v4.8.0** :
+
+- [Télécharger `TheGoldenClean-Setup-4.8.0.exe`](https://github.com/yousseftuto14/nettoyeur-pc-reel/releases/download/v4.8.0/TheGoldenClean-Setup-4.8.0.exe) — 66,1 Mo.
+- [Voir toutes les versions](https://github.com/yousseftuto14/nettoyeur-pc-reel/releases)
+
+> Windows peut afficher un avertissement SmartScreen pour un exécutable non signé. Vérifiez toujours la taille du fichier et la page GitHub Releases officielle.
+
+## 🛠️ Installation
+
+1. Téléchargez l'installeur depuis la release stable.
+2. Exécutez le `.exe` et acceptez le contrôle UAC Windows si demandé.
+3. Lancez **Nettoyeur PC Réel** depuis le menu Démarrer.
+
+## 🧱 Compilation depuis les sources
+
+```bat
+pip install -r requirements.txt
+python main.py
+```
+
+## 📄 Licence
+
+Code distribué sous licence [MIT](LICENSE). Vous pouvez l'utiliser, le modifier et le redistribuer en conservant l'avis de licence.
+
+## 🤝 Communauté
+
+- [Discord permanent](https://discord.gg/q7K6wq5s4)
+- [WhatsApp](https://wa.me/96171291856)
+- [Site officiel](https://yousseftuto14.github.io/)
+- [Historique complet des versions](https://yousseftuto14.github.io/changelog.html)
+
+Développé par **Youssef Tuto14** — Nabati, Liban.
 # 👋 Youssef Tuto14
 
 **Développeur et créateur d'applications** — passionné d'informatique, j'imagine, je code et je partage des outils qui rendent l'ordinateur plus simple et plus agréable à utiliser.
