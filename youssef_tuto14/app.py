@@ -88,6 +88,7 @@ class YoussefTuto14App(ctk.CTk):
         self.auto_refresh = ctk.BooleanVar(value=True)
         self.poll_count = 0
         self._resize_timer: str | None = None
+        self.update_busy = False  # évite deux téléchargements / lancements concurrents
 
         self._build_sidebar()
         self._build_content()
@@ -1752,9 +1753,13 @@ class YoussefTuto14App(ctk.CTk):
 
     def _offer_update(self, release: dict | None) -> None:
         """Mode automatique : télécharge puis lance l'installateur sans clic."""
+        if self.update_busy:
+            log("Mise à jour : une opération est déjà en cours, ignorée.")
+            return
         if not release:
             log("Mise à jour : aucune nouvelle version disponible.")
             return
+        self.update_busy = True
         log(
             f"Mise à jour auto : version {release['version']} détectée, "
             "téléchargement en cours."
@@ -1765,7 +1770,13 @@ class YoussefTuto14App(ctk.CTk):
                 path = updater.download_release(release)
                 self.after(0, lambda: self._launch_update(path))
             except Exception as exc:
-                self.after(0, lambda: log(f"Mise à jour auto refusée : {exc}"))
+                self.after(
+                    0,
+                    lambda: (
+                        setattr(self, "update_busy", False),
+                        log(f"Mise à jour auto refusée : {exc}"),
+                    ),
+                )
 
         threading.Thread(target=worker, daemon=True, name="yt14-download").start()
 
@@ -1775,6 +1786,7 @@ class YoussefTuto14App(ctk.CTk):
             log("Mise à jour auto : installation lancée (UAC), fermeture de l'app.")
             self.after(400, self.destroy)
         else:
+            self.update_busy = False
             log(f"Mise à jour auto : lancement impossible ({path}).")
 
 

@@ -58,7 +58,10 @@ def check_latest(repo: str | None = None) -> dict | None:
         return None
 
     tag = str(data.get("tag_name") or "")
-    if _version_key(tag) <= _version_key(config.VERSION):
+    if not tag or _version_key(tag) <= _version_key(config.VERSION):
+        return None
+    if data.get("draft") or data.get("prerelease"):
+        # Sécurité : on ne propose que des versions stables.
         return None
 
     asset = None
@@ -70,40 +73,88 @@ def check_latest(repo: str | None = None) -> dict | None:
     if not asset:
         return None
 
+    download_url = str(asset.get("browser_download_url") or "")
+    if not download_url.startswith("https://"):
+        return None
+
     digest = str(asset.get("digest") or "")
     sha256 = digest.split(":", 1)[1] if ":" in digest else digest
     return {
         "version": tag.lstrip("v"),
         "notes": str(data.get("body") or ""),
         "name": str(asset.get("name") or "Installateur Youssef Tuto14.exe"),
-        "url": str(asset.get("browser_download_url") or ""),
+        "url": download_url,
         "sha256": sha256.lower(),
+        "size": int(asset.get("size") or 0),
         "html_url": str(data.get("html_url") or url),
     }
 
 
+def _sha256_of(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        for chunk in iter(lambda: handle.read(1024 * 256), b""):
+            digest.update(chunk)
+    return digest.hexdigest().lower()
+
+
+def _is_valid(path: Path, release: dict) -> bool:
+    """Vérifie taille et empreinte avant de faire confiance au fichier."""
+    if not path.is_file() or path.stat().st_size == 0:
+        return False
+    expected_size = int(release.get("size") or 0)
+    if expected_size and path.stat().st_size != expected_size:
+        return False
+    expected_sha = str(release.get("sha256") or "").lower()
+    if expected_sha and _sha256_of(path) != expected_sha:
+        return False
+    return bool(expected_sha or expected_size)
+
+
 def download_release(release: dict) -> Path:
-    """Télécharge et vérifie l'installateur (SHA-256 si fourni par GitHub)."""
+    """Télécharge et vérifie l'installateur avec écriture atomique."""
+    if not release.get("url"):
+        raise ValueError("Aucune URL de téléchargement fournie par GitHub.")
     UPDATE_DIR.mkdir(parents=True, exist_ok=True)
     target = UPDATE_DIR / release["name"]
+    if _is_valid(target, release):
+        log(f"Mise à jour déjà téléchargée et vérifiée : {target}")
+        return target
+
+    part = UPDATE_DIR / f"{release['name']}.part"
+    part.unlink(missing_ok=True)
     request = urllib.request.Request(release["url"], headers={"User-Agent": USER_AGENT})
     digest = hashlib.sha256()
-    with urllib.request.urlopen(request, timeout=180) as response, target.open("wb") as out:
-        while True:
-            chunk = response.read(1024 * 256)
-            if not chunk:
-                break
-            out.write(chunk)
-            digest.update(chunk)
-    if release.get("sha256") and digest.hexdigest().lower() != release["sha256"]:
-        target.unlink(missing_ok=True)
+    try:
+        with urllib.request.urlopen(request, timeout=180) as response, part.open("wb") as out:
+            while True:
+                chunk = response.read(1024 * 256)
+                if not chunk:
+                    break
+                out.write(chunk)
+                digest.update(chunk)
+    except Exception:
+        part.unlink(missing_ok=True)
+        raise
+
+    expected_size = int(release.get("size") or 0)
+    if expected_size and part.stat().st_size != expected_size:
+        part.unlink(missing_ok=True)
+        raise ValueError("Taille du téléchargement incorrecte : installation refusée.")
+    expected_sha = str(release.get("sha256") or "").lower()
+    if expected_sha and digest.hexdigest().lower() != expected_sha:
+        part.unlink(missing_ok=True)
         raise ValueError("Signature SHA-256 invalide : installation refusée.")
+    part.replace(target)
     log(f"Mise à jour téléchargée et vérifiée : {target}")
     return target
 
 
 def launch_installer(installer: Path) -> bool:
     """Lance l'installateur avec élévation UAC, en mode mise à jour silencieuse."""
+    if not _is_valid(installer, {}):
+        log(f"Mise à jour : installateur absent ou invalide ({installer})")
+        return False
     try:
         result = ctypes.windll.shell32.ShellExecuteW(
             None,
