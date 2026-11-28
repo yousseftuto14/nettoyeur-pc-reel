@@ -259,3 +259,23 @@ The Golden Clean/
 
 **The Golden Clean** · Build 4.6.0 — par Youssef
 "Fluide. Propre. Sécurisé."
+## 📚 Catalogue des applications — The Golden Beast
+
+| Catégorie | Projet | Rôle | Lien |
+|---|---|---|---|
+| Royal API / The Golden Beast | `the-black-beast` (privé) | Application Clash Royale locale, decks intelligents, assets embarqués, mise à jour native | [Release v2.2.22-b107](https://the-black-beast.onrender.com/mobile/) |
+| Application APK / mobile | `YoussefTuto14Android` | Base Flutter/Dart Android à structurer | [Projet](https://github.com/yousseftuto14/YoussefTuto14Android) |
+| PC / Windows / système | `YoussefTuto14` | Utilitaires PC, monitoring, optimisation Windows | [Profil](https://github.com/yousseftuto14) |
+| Utilitaire jeu / PC | `MC5-Trainer` | Outil Windows pour Modern Combat 5 | [Projet](https://github.com/yousseftuto14/MC5-Trainer) |
+| Site / portfolio | `yousseftuto14.github.io` | Site personnel, SEO, présentation des applications | [Site](https://yousseftuto14.github.io) |
+
+### 📦 Dernière release
+
+- Version **2.2.22**, build **107**, signal **2026-11-28-v2.2.22-b107**.
+- APK signé attaché à la release `v2.2.22-b107` : `app.apk` (38788645 octets).
+- Téléchargement public : `https://the-black-beast.onrender.com/download/app.apk`.
+- Mise à jour dans l'APK : le bouton « Installer la mise à jour » lance le téléchargement et l'installation natifs via AndroidBridge.
+
+---
+
+Auteur : Youssef Tuto14.
