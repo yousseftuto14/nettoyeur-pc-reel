@@ -5794,15 +5794,21 @@ class TheGoldenCleanApp(ctk.CTk):
             if now - self._dup_progress_last < 0.12:
                 return
             self._dup_progress_last = now
-            self.after(
-                0,
-                lambda: (
-                    self.duplicate_progress.set(min(1.0, max(0.0, done / max(1, total)))),
-                    self.duplicate_status.configure(
-                        text=f"{message} — {done}/{total} (annulable)"
-                    ),
-                ),
-            )
+            def apply_progress(d=done, t=total, m=message) -> None:
+                try:
+                    if self._alive(getattr(self, "duplicate_progress", None)):
+                        self.duplicate_progress.set(min(1.0, max(0.0, d / max(1, t))))
+                    if self._alive(getattr(self, "duplicate_status", None)):
+                        self.duplicate_status.configure(
+                            text=f"{m} — {d}/{t} (annulable)"
+                        )
+                except Exception as exc:
+                    log(f"Scan doublons : progression ignorée ({exc})", "WARNING")
+
+            try:
+                self.after(0, apply_progress)
+            except Exception as exc:
+                log(f"Scan doublons : after ignoré ({exc})", "WARNING")
 
         try:
             if mode == "fuzzy":
@@ -5815,14 +5821,22 @@ class TheGoldenCleanApp(ctk.CTk):
                     cancel_event=event, progress=progress,
                 )
             else:
-                groups = duplicates.scan_duplicates(max_groups=40, cancel_event=event)
+                groups = duplicates.scan_duplicates(
+                    max_groups=40, cancel_event=event, progress=progress
+                )
             error = None
         except Exception as exc:
             groups, error = [], str(exc)
             log(f"Scan doublons : erreur ({exc})", "WARNING")
-        self.after(
-            0, lambda: self._finish_duplicate_scan(groups, error, event.is_set(), mode)
-        )
+        try:
+            self.after(
+                0,
+                lambda g=groups, e=error, c=event.is_set(), m=mode: (
+                    self._finish_duplicate_scan(g, e, c, m)
+                ),
+            )
+        except Exception as exc:
+            log(f"Scan doublons : fin ignorée ({exc})", "WARNING")
 
     def _duplicate_progress(self, done: int, total: int, message: str) -> None:
         if self._alive(getattr(self, "duplicate_progress", None)):
