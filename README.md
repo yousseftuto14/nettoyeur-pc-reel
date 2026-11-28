@@ -1,8 +1,11 @@
-# 🛡️ YOUSSEF TUTO14 — YOU2SEF TU TO 14 · BUILD 4.1
+# 🛡️ YOUSSEF TUTO14 — YOU2SEF TU TO 14 · BUILD 4.5.0
 
 Application **officielle installable** de monitoring, nettoyage et optimisation Windows.
 Interface "Aurore" (mauve profond / vert menthe / cyan), moteur de télémétrie séparé,
-**33 modules de nettoyage**, analyse du stockage et widgets bureau persistants.
+**33 modules de nettoyage**, analyse du stockage, widgets bureau persistants et outils avancés.
+
+Mise à jour automatique **stable uniquement** : téléchargement atomique, vérification
+taille + SHA-256, verrou anti-doublon, notification Windows installer prête.
 
 > 📱 Version Android ensuite — on commence par le PC.
 
@@ -28,7 +31,7 @@ L'installateur :
 - Jauges animées par interpolation, listes scrollables dessinées à la main.
 - Aucun widget Windows natif daté (`ttk.Treeview` supprimé).
 
-## 🎨 Les 8 espaces
+## 🎨 Les 9 espaces
 
 | # | Espace | Contenu |
 |---|---|---|
@@ -38,8 +41,9 @@ L'installateur :
 | 04 | DÉMARRAGE | Désactivation réversible + restauration |
 | 05 | STOCKAGE | Disques, I/O disque en direct, scan des gros fichiers et dossiers lourds |
 | 06 | WIDGETS BUREAU | Création de widgets flottants always-on-top, persistés |
-| 07 | JOURNAL | Traçabilité complète |
-| 08 | À PROPOS | Signature Youssef Tuto14 |
+| 07 | OUTILS | Doublons SHA-256 → Corbeille, export journal TXT/JSON/CSV, historique des versions |
+| 08 | JOURNAL | Traçabilité complète |
+| 09 | À PROPOS | Signature Youssef Tuto14 |
 
 ## 🧩 Nouveautés du build 4
 

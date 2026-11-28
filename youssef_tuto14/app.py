@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import csv
 import json
 import queue
 import threading
@@ -13,8 +14,9 @@ from types import SimpleNamespace
 import customtkinter as ctk
 
 from . import (
-    cleaner, config, desktop_widgets, monitor, processes,
-    protection, settings, startup, storage, updater, utils,
+    cleaner, config, desktop_widgets, duplicates, monitor, notifications,
+    processes, protection, settings, startup, storage, updater, utils,
+    version_history,
 )
 from .config import COLORS
 from . import modernui
@@ -54,11 +56,51 @@ CATEGORY_COLORS = {
 }
 
 
+def _parse_log_entries(text: str) -> list[dict]:
+    """Convertit le journal en {horodatage, action, detail}.
+
+    Deux formats sont acceptés : ``horodatage|action|détail`` et le format
+    historique de l'application ``[horodatage] [NIVEAU] message``.
+    """
+    entries: list[dict] = []
+    for raw in text.splitlines():
+        line = raw.strip()
+        if not line:
+            continue
+        if "|" in line:
+            parts = line.split("|", 2)
+            entries.append(
+                {
+                    "horodatage": parts[0].strip(),
+                    "action": parts[1].strip(),
+                    "detail": parts[2].strip() if len(parts) > 2 else "",
+                }
+            )
+            continue
+        if line.startswith("[") and "]" in line:
+            first_end = line.find("]")
+            stamp = line[1:first_end].strip()
+            rest = line[first_end + 1:].strip()
+            action, detail = "", rest
+            if rest.startswith("["):
+                second_end = rest.find("]")
+                if second_end != -1:
+                    action = rest[1:second_end].strip()
+                    detail = rest[second_end + 1:].strip()
+            entries.append(
+                {"horodatage": stamp, "action": action, "detail": detail}
+            )
+            continue
+        entries.append({"horodatage": "", "action": "", "detail": line})
+    return entries
+
+
 class YoussefTuto14App(ctk.CTk):
     def __init__(self) -> None:
         super().__init__()
         config.ensure_app_dirs()
         log(f"Démarrage Youssef Tuto14 v{VERSION}")
+        version_history.record_current_version(VERSION)
 
         ctk.set_appearance_mode(config.APPEARANCE)
         ctk.set_default_color_theme(config.COLOR_THEME)
@@ -89,6 +131,10 @@ class YoussefTuto14App(ctk.CTk):
         self.poll_count = 0
         self._resize_timer: str | None = None
         self.update_busy = False  # évite deux téléchargements / lancements concurrents
+        self.duplicate_groups: list[dict] = []
+        self.duplicate_cancel: threading.Event | None = None
+        self.duplicate_scanning = False
+        self.selected_duplicate: int | None = None
 
         self._build_sidebar()
         self._build_content()
@@ -142,6 +188,8 @@ class YoussefTuto14App(ctk.CTk):
     def _on_close(self) -> None:
         self.monitor_service.stop()
         self.storage_scanner.cancel()
+        if self.duplicate_cancel is not None:
+            self.duplicate_cancel.set()
         self.widget_manager.save()
         self.destroy()
 
@@ -300,6 +348,8 @@ class YoussefTuto14App(ctk.CTk):
             self._refresh_widgets_ui()
         elif key == "log":
             self._refresh_log()
+        elif key == "tools":
+            self._refresh_history()
 
     # ==================================================================
     # Monitoring
@@ -1587,9 +1637,9 @@ class YoussefTuto14App(ctk.CTk):
         ctk.CTkLabel(
             card,
             text=(
-                "Doublons et gros fichiers : analyse disponible dans l'onglet Stockage.\n"
+                "Doublons : analyse des dossiers publics, suppression via la Corbeille seulement.\n"
                 "Whitelist et quarantaine : applications protégées et suppression réversible.\n"
-                "Journal : export complet de toutes les actions."
+                "Journal : export TXT, JSON ou CSV de toutes les actions."
             ),
             font=FONT_BODY, text_color=COLORS["text_muted"],
             justify="left", anchor="w",
@@ -1598,17 +1648,84 @@ class YoussefTuto14App(ctk.CTk):
         actions = ctk.CTkFrame(card, fg_color="transparent")
         actions.grid(row=2, column=0, sticky="ew", padx=20, pady=(0, 18))
         ctk.CTkButton(
-            actions, text="ANALYSER LE STOCKAGE", font=FONT_H3,
+            actions, text="ANALYSER LE STOCKAGE", font=FONT_SMALL,
             fg_color=COLORS["accent"], hover_color=COLORS["accent_hover"],
-            text_color="#FFFFFF", height=38, corner_radius=12,
+            text_color="#FFFFFF", height=34, corner_radius=12,
             command=lambda: self.show_view("storage"),
         ).pack(side="left", padx=(0, 8))
         ctk.CTkButton(
-            actions, text="EXPORTER LE JOURNAL", font=FONT_H3,
+            actions, text="ANALYSER LES DOUBLONS", font=FONT_SMALL,
+            fg_color=shade(COLORS["green"], 0.18), hover_color=shade(COLORS["green"], 0.30),
+            text_color=COLORS["green"], height=34, corner_radius=12,
+            command=self._scan_duplicates,
+        ).pack(side="left", padx=(0, 8))
+        for label, command in (
+            ("EXPORTER TXT", self._export_log_txt),
+            ("EXPORTER JSON", self._export_log_json),
+            ("EXPORTER CSV", self._export_log_csv),
+        ):
+            ctk.CTkButton(
+                actions, text=label, font=FONT_SMALL, height=34, corner_radius=12,
+                fg_color=COLORS["panel_light"], border_width=1,
+                border_color=COLORS["border"], text_color=COLORS["text"],
+                command=command,
+            ).pack(side="left", padx=(0, 8))
+
+        dup_card = ctk.CTkFrame(
+            scroll, fg_color=COLORS["panel"], corner_radius=20,
+            border_width=1, border_color=COLORS["border"],
+        )
+        dup_card.pack(fill="x", padx=24, pady=12)
+        dup_card.grid_columnconfigure(0, weight=1)
+        ctk.CTkLabel(
+            dup_card, text="DOUBLONS — DOSSIERS PUBLICS", font=FONT_H2,
+            text_color=COLORS["text"],
+        ).grid(row=0, column=0, sticky="w", padx=20, pady=(16, 4))
+        ctk.CTkLabel(
+            dup_card,
+            text=(
+                "Taille puis SHA-256 · fichiers de 4 Ko à 512 Mo · téléchargements, documents, "
+                "bureau, images, films et musique uniquement. Aucun fichier système analysé."
+            ),
+            font=FONT_SMALL, text_color=COLORS["text_muted"],
+            justify="left", anchor="w",
+        ).grid(row=1, column=0, sticky="w", padx=20, pady=(0, 10))
+
+        dup_actions = ctk.CTkFrame(dup_card, fg_color="transparent")
+        dup_actions.grid(row=2, column=0, sticky="ew", padx=20, pady=(0, 8))
+        self.duplicate_stop_button = ctk.CTkButton(
+            dup_actions, text="ARRÊTER LE SCAN", font=FONT_SMALL, height=30,
             fg_color=COLORS["panel_light"], border_width=1,
-            border_color=COLORS["border"], text_color=COLORS["text"],
-            height=38, corner_radius=12, command=self._export_log_txt,
-        ).pack(side="left")
+            border_color=COLORS["border"], text_color=COLORS["text_muted"],
+            state="disabled", command=self._cancel_duplicate_scan,
+        )
+        self.duplicate_stop_button.pack(side="left", padx=(0, 8))
+        self.duplicate_recycle_button = ctk.CTkButton(
+            dup_actions, text="→ CORBEILLE (DOUBLONS)", font=FONT_SMALL, height=30,
+            fg_color=shade(COLORS["danger"], 0.18), border_width=1,
+            border_color=shade(COLORS["danger"], 0.45), text_color=COLORS["danger"],
+            command=self._recycle_duplicates,
+        )
+        self.duplicate_recycle_button.pack(side="left")
+
+        self.duplicate_status = ctk.CTkLabel(
+            dup_card, text="Prêt. Sélectionne un groupe pour ne garder qu'une copie.",
+            font=FONT_SMALL, text_color=COLORS["text_muted"], anchor="w",
+        )
+        self.duplicate_status.grid(row=3, column=0, sticky="ew", padx=20, pady=(0, 8))
+
+        self.duplicate_list = ModernList(
+            dup_card,
+            columns=[
+                {"key": "hash", "label": "SHA-256", "width": 138, "font": FONT_SMALL},
+                {"key": "size", "label": "TAILLE", "width": 90, "font": FONT_SMALL},
+                {"key": "count", "label": "COPIES", "width": 66, "font": FONT_SMALL},
+                {"key": "path", "label": "CHEMIN (1 FICHIER CONSERVÉ)", "font": FONT_SMALL},
+            ],
+            row_height=30, height=210,
+            on_select=self._on_duplicate_select,
+        )
+        self.duplicate_list.grid(row=4, column=0, sticky="ew", padx=10, pady=(0, 12))
 
         info = ctk.CTkFrame(
             scroll, fg_color=COLORS["panel"], corner_radius=20,
@@ -1638,10 +1755,211 @@ class YoussefTuto14App(ctk.CTk):
                 row, text=value, font=FONT_H3, text_color=COLORS["accent"]
             ).pack(side="right")
 
+        history = ctk.CTkFrame(
+            scroll, fg_color=COLORS["panel"], corner_radius=20,
+            border_width=1, border_color=COLORS["border"],
+        )
+        history.pack(fill="x", padx=24, pady=(12, 24))
+        history.grid_columnconfigure(0, weight=1)
+        ctk.CTkLabel(
+            history, text="HISTORIQUE DES VERSIONS", font=FONT_H2,
+            text_color=COLORS["text"],
+        ).grid(row=0, column=0, sticky="w", padx=20, pady=(16, 6))
+        self.history_box = ctk.CTkTextbox(
+            history, height=100, font=FONT_MONO,
+            fg_color=COLORS["bg"], text_color=COLORS["text_muted"],
+        )
+        self.history_box.grid(row=1, column=0, sticky="ew", padx=20, pady=(0, 18))
+        self._refresh_history()
+
+    def _refresh_history(self) -> None:
+        """Recharge l'historique dans la zone en lecture seule."""
+        if not hasattr(self, "history_box"):
+            return
+        entries = list(reversed(version_history.load_history()))
+        self.history_box.configure(state="normal")
+        self.history_box.delete("1.0", "end")
+        self.history_box.insert(
+            "1.0",
+            "\n".join(
+                f"{entry['version']}  ·  {entry['date'] or 'date inconnue'}"
+                for entry in entries
+            ) or "Aucune version enregistrée.",
+        )
+        self.history_box.configure(state="disabled")
+
+    # ------------------------------------------------------------------
+    # Doublons (lecture seule, suppression par la Corbeille uniquement)
+    # ------------------------------------------------------------------
+    def _scan_duplicates(self) -> None:
+        """Lance l'analyse des doublons dans un thread annulable."""
+        if self.duplicate_scanning:
+            messagebox.showinfo("Doublons", "Une analyse est déjà en cours.", parent=self)
+            return
+        event = threading.Event()
+        self.duplicate_cancel = event
+        self.duplicate_scanning = True
+        self.duplicate_stop_button.configure(state="normal")
+        self.duplicate_status.configure(
+            text="ANALYSE EN COURS — dossiers publics, fichiers 4 Ko – 512 Mo…"
+        )
+        threading.Thread(
+            target=self._duplicate_worker, args=(event,),
+            daemon=True, name="yt14-duplicates",
+        ).start()
+
+    def _duplicate_worker(self, event: threading.Event) -> None:
+        try:
+            groups = duplicates.scan_duplicates(max_groups=40, cancel_event=event)
+            error = None
+        except Exception as exc:
+            groups, error = [], str(exc)
+            log(f"Scan doublons : erreur ({exc})", "WARNING")
+        self.after(
+            0, lambda: self._finish_duplicate_scan(groups, error, event.is_set())
+        )
+
+    def _cancel_duplicate_scan(self) -> None:
+        if self.duplicate_scanning and self.duplicate_cancel is not None:
+            self.duplicate_cancel.set()
+            self.duplicate_status.configure(text="ANNULATION EN COURS…")
+
+    def _finish_duplicate_scan(
+        self, groups: list[dict], error: str | None, cancelled: bool
+    ) -> None:
+        self.duplicate_scanning = False
+        self.duplicate_cancel = None
+        self.duplicate_stop_button.configure(state="disabled")
+        self.duplicate_groups = groups or []
+        self.selected_duplicate = None
+        self._render_duplicate_rows()
+        if error:
+            self.duplicate_status.configure(text=f"ÉCHEC — {error}")
+        elif cancelled:
+            self.duplicate_status.configure(
+                text=f"ANALYSE ANNULÉE — {len(self.duplicate_groups)} groupes partiels."
+            )
+        else:
+            wasted = sum(
+                group["size"] * (group["count"] - 1)
+                for group in self.duplicate_groups
+            )
+            self.duplicate_status.configure(
+                text=(
+                    f"TERMINÉ — {len(self.duplicate_groups)} groupes, "
+                    f"{utils.format_size(wasted)} récupérables (corbeille seulement)."
+                )
+            )
+
+    def _render_duplicate_rows(self) -> None:
+        rows = []
+        for index, group in enumerate(self.duplicate_groups):
+            paths = group.get("paths") or []
+            rows.append(
+                {
+                    "hash": str(group.get("hash", ""))[:16] + "…",
+                    "size": utils.format_size(group.get("size", 0)),
+                    "count": str(group.get("count", len(paths))),
+                    "path": str(paths[0]) if paths else "—",
+                    "_index": index,
+                    "color": COLORS["green"],
+                }
+            )
+        self.duplicate_list.set_rows(rows)
+
+    def _on_duplicate_select(self, row: dict) -> None:
+        index = row.get("_index")
+        self.selected_duplicate = index if isinstance(index, int) else None
+
+    def _recycle_duplicates(self) -> None:
+        """Envoie les copies surnuméraires à la corbeille après résumé exact."""
+        index = self.selected_duplicate
+        if index is None or not 0 <= index < len(self.duplicate_groups):
+            messagebox.showinfo(
+                "Doublons", "Sélectionne un groupe dans la liste.", parent=self
+            )
+            return
+        group = self.duplicate_groups[index]
+        paths = [str(item) for item in group.get("paths", [])]
+        if len(paths) < 2:
+            return
+        keep, redundant = paths[0], paths[1:]
+        expected = str(group.get("hash", "")).lower()
+        expected_size = int(group.get("size", 0))
+
+        # Double vérification juste avant la suppression : whitelist, chemin
+        # public et empreinte identique à celle du scan.
+        for path in [keep, *redundant]:
+            if not duplicates.is_public_path(path):
+                messagebox.showerror(
+                    "Sécurité",
+                    f"Chemin hors des dossiers publics autorisés :\n{path}",
+                    parent=self,
+                )
+                return
+            try:
+                if Path(path).stat().st_size != expected_size:
+                    raise ValueError("taille modifiée")
+            except (OSError, ValueError):
+                messagebox.showerror(
+                    "Sécurité", f"Fichier modifié depuis l'analyse :\n{path}", parent=self
+                )
+                return
+            if duplicates.hash_file(path) != expected:
+                messagebox.showerror(
+                    "Sécurité", f"Empreinte modifiée depuis l'analyse :\n{path}", parent=self
+                )
+                return
+
+        listing = "\n".join(f"  • {path}" for path in redundant)
+        total = expected_size * len(redundant)
+        if not messagebox.askyesno(
+            "Corbeille — doublons",
+            (
+                f"Groupe SHA-256 {expected[:16]}…\n\n"
+                f"Conservé : {keep}\n\n"
+                f"À envoyer à la corbeille ({len(redundant)} fichier(s), "
+                f"{utils.format_size(total)}) :\n{listing}\n\n"
+                "Aucune suppression définitive."
+            ),
+            parent=self,
+        ):
+            return
+
+        results: list[tuple[bool, str, str]] = []
+        for path in redundant:
+            ok, message = storage.send_to_recycle_bin(path)
+            results.append((ok, path, message))
+            log(f"Doublon → corbeille : {path} — {message}")
+        failures = [item for item in results if not item[0]]
+        if failures:
+            messagebox.showerror(
+                "Corbeille — doublons",
+                f"{len(failures)} échec(s) sur {len(results)} :\n"
+                + "\n".join(f"  • {path} — {msg}" for _ok, path, msg in failures),
+                parent=self,
+            )
+        else:
+            messagebox.showinfo(
+                "Corbeille — doublons",
+                f"{len(results)} fichier(s) envoyés à la corbeille "
+                f"({utils.format_size(total)} récupérables).",
+                parent=self,
+            )
+        self.duplicate_groups.pop(index)
+        self.selected_duplicate = None
+        self._render_duplicate_rows()
+        self.duplicate_status.configure(
+            text=f"{len(self.duplicate_groups)} groupe(s) restant(s) après envoi à la corbeille."
+        )
+
+    # ------------------------------------------------------------------
+    # Export du journal
+    # ------------------------------------------------------------------
     def _export_log_txt(self) -> None:
         target = filedialog.asksaveasfilename(
             parent=self,
-            title="Exporter le journal",
+            title="Exporter le journal (TXT)",
             defaultextension=".txt",
             initialfile="youssef_tuto14_journal.txt",
             filetypes=(("Fichiers texte", "*.txt"), ("Tous les fichiers", "*.*")),
@@ -1651,7 +1969,57 @@ class YoussefTuto14App(ctk.CTk):
         try:
             source = config.LOG_FILE.read_text(encoding="utf-8", errors="replace")
             Path(target).write_text(source, encoding="utf-8")
-            log("Journal exporté avec succès.")
+            log("Journal exporté avec succès (TXT).")
+        except Exception as exc:
+            messagebox.showerror("Export", f"Impossible d'exporter le journal : {exc}", parent=self)
+
+    def _export_log_json(self) -> None:
+        target = filedialog.asksaveasfilename(
+            parent=self,
+            title="Exporter le journal (JSON)",
+            defaultextension=".json",
+            initialfile="youssef_tuto14_journal.json",
+            filetypes=(("Fichiers JSON", "*.json"), ("Tous les fichiers", "*.*")),
+        )
+        if target:
+            self._write_log_export(target, "json")
+
+    def _export_log_csv(self) -> None:
+        target = filedialog.asksaveasfilename(
+            parent=self,
+            title="Exporter le journal (CSV)",
+            defaultextension=".csv",
+            initialfile="youssef_tuto14_journal.csv",
+            filetypes=(("Fichiers CSV", "*.csv"), ("Tous les fichiers", "*.*")),
+        )
+        if target:
+            self._write_log_export(target, "csv")
+
+    def _write_log_export(self, target: str, kind: str) -> None:
+        try:
+            source = (
+                config.LOG_FILE.read_text(encoding="utf-8", errors="replace")
+                if config.LOG_FILE.exists()
+                else ""
+            )
+            entries = _parse_log_entries(source)
+            if kind == "json":
+                Path(target).write_text(
+                    json.dumps(entries, ensure_ascii=False, indent=2), encoding="utf-8"
+                )
+            else:
+                with open(target, "w", encoding="utf-8-sig", newline="") as handle:
+                    writer = csv.writer(handle, delimiter=";")
+                    writer.writerow(("horodatage", "action", "detail"))
+                    for entry in entries:
+                        writer.writerow(
+                            (entry["horodatage"], entry["action"], entry["detail"])
+                        )
+            log(f"Journal exporté avec succès ({kind.upper()}) : {len(entries)} entrées.")
+            messagebox.showinfo(
+                "Export", f"{len(entries)} entrées exportées en {kind.upper()}.",
+                parent=self,
+            )
         except Exception as exc:
             messagebox.showerror("Export", f"Impossible d'exporter le journal : {exc}", parent=self)
 
@@ -1768,6 +2136,10 @@ class YoussefTuto14App(ctk.CTk):
         def worker() -> None:
             try:
                 path = updater.download_release(release)
+                notifications.notify(
+                    "Youssef Tuto14",
+                    f"Mise à jour {release['version']} prête, installation en cours...",
+                )
                 self.after(0, lambda: self._launch_update(path))
             except Exception as exc:
                 self.after(
