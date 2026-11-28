@@ -8,15 +8,29 @@ from collections import deque
 import customtkinter as ctk
 import tkinter as tk
 
-from . import clean_history, config
+from . import clean_history, config, theme
 from .config import COLORS
 from .utils import format_size
 
-FONT_MONO = ("Cascadia Mono", 10)
-FONT_MONO_BIG = ("Cascadia Mono", 21, "bold")
-FONT_UI = ("Segoe UI", 12)
-FONT_UI_BOLD = ("Segoe UI", 13, "bold")
-FONT_TINY = ("Segoe UI", 10)
+# Polices des canvas : recalculées via theme.scaled_font() à chaque bascule
+# d'échelle (1.0 / 1.15 / 1.30), avant la reconstruction des vues.
+_FONT_BASE = {
+    "FONT_MONO": ("Cascadia Mono", 10),
+    "FONT_MONO_BIG": ("Cascadia Mono", 21, "bold"),
+    "FONT_UI": ("Segoe UI", 12),
+    "FONT_UI_BOLD": ("Segoe UI", 13, "bold"),
+    "FONT_TINY": ("Segoe UI", 10),
+}
+
+
+def refresh_fonts() -> None:
+    """Applique le facteur de police persistant aux polices dessinées."""
+    globals().update(
+        {name: theme.scaled_font(base) for name, base in _FONT_BASE.items()}
+    )
+
+
+refresh_fonts()
 
 # ---------------------------------------------------------------------------
 # Gestion centralisée des redessins.

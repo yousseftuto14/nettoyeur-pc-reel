@@ -19,15 +19,15 @@ import urllib.request
 import webbrowser
 from datetime import datetime
 from pathlib import Path
-from tkinter import filedialog, messagebox
+from tkinter import colorchooser, filedialog, messagebox
 from types import SimpleNamespace
 
 import customtkinter as ctk
 
 from . import (
-    cleaner, clean_history, clean_profiles, config, desktop_widgets, duplicates, monitor,
-    notifications, preferences_io, processes, protection, settings, startup, storage,
-    theme, updater, utils, version_history,
+    cleaner, clean_history, clean_profiles, config, desktop_widgets, duplicates,
+    file_filters, lan_sync, monitor, notifications, preferences_io, processes,
+    protection, settings, startup, storage, theme, updater, utils, version_history,
 )
 from .config import COLORS
 from . import modernui
@@ -37,12 +37,35 @@ from .modernui import (
 from .utils import log
 from .version import APP_TAGLINE, AUTHOR, VERSION
 
-FONT_TITLE = ("Segoe UI", 25, "bold")
-FONT_H2 = ("Segoe UI", 17, "bold")
-FONT_H3 = ("Segoe UI", 13, "bold")
-FONT_BODY = ("Segoe UI", 12)
-FONT_SMALL = ("Segoe UI", 10)
-FONT_MONO = ("Cascadia Mono", 11)
+# Polices de base : les constantes module sont recalculées via theme.scaled_font
+# à chaque reconstruction (1.0 / 1.15 / 1.30) avant la création des widgets.
+_FONT_BASE = {
+    "FONT_TITLE": ("Segoe UI", 25, "bold"),
+    "FONT_H2": ("Segoe UI", 17, "bold"),
+    "FONT_H3": ("Segoe UI", 13, "bold"),
+    "FONT_BODY": ("Segoe UI", 12),
+    "FONT_SMALL": ("Segoe UI", 10),
+    "FONT_MONO": ("Cascadia Mono", 11),
+    "FONT_BUTTON": ("Segoe UI", 12, "bold"),
+    "FONT_BRAND": ("Segoe UI", 16, "bold"),
+    "FONT_HERO_UI": ("Segoe UI", 24, "bold"),
+    "FONT_LOGO": ("Cascadia Mono", 19, "bold"),
+    "FONT_CAPS": ("Cascadia Mono", 10),
+    "FONT_MONO_MID": ("Cascadia Mono", 12),
+    "FONT_TINY_MONO": ("Cascadia Mono", 9),
+    "FONT_HERO": ("Cascadia Mono", 42, "bold"),
+}
+
+
+def _refresh_font_constants() -> None:
+    """Met à jour les polices courantes selon le facteur persistant."""
+    globals().update(
+        {name: theme.scaled_font(base) for name, base in _FONT_BASE.items()}
+    )
+    modernui.refresh_fonts()
+
+
+_refresh_font_constants()
 
 
 def _asset_path(relative: str) -> Path:
@@ -526,9 +549,27 @@ class TheGoldenCleanApp(ctk.CTk):
         self._pending_theme_rebuild = False
         self.assistant_window: ctk.CTkToplevel | None = None
         self.guide_waiting_result = False
+        # 5.1.0 — thème personnalisé, texte agrandi, filtres, kiosque, LAN.
+        self.font_scale = settings.get_font_scale()
+        self.custom_colors = settings.get_custom_colors()
+        self.kiosk_mode = settings.get_kiosk_mode()
+        self.file_filter = file_filters.FileFilters()
+        self.duplicate_filtered: list[dict] = []
+        self.filter_include_var = ctk.StringVar(value="")
+        self.filter_exclude_var = ctk.StringVar(value="")
+        self.filter_min_var = ctk.StringVar(value="0")
+        self.filter_age_var = ctk.StringVar(value="")
+        self.lan_server: lan_sync.LanServer | None = None
+        self.lan_host_var = ctk.StringVar(value=lan_sync.local_ip())
+        self.lan_port_var = ctk.StringVar(value=str(lan_sync.DEFAULT_PORT))
+        self.lan_peer_host_var = ctk.StringVar(value=lan_sync.local_ip())
+        self.lan_peer_port_var = ctk.StringVar(value=str(lan_sync.DEFAULT_PORT))
+        self.lan_peer_token_var = ctk.StringVar(value="")
 
+        _refresh_font_constants()  # applique l'échelle avant la création des polices
         self._build_sidebar()
         self._build_content()
+        self._apply_kiosk_state()
         self.show_view("monitoring")
         self.widget_manager = desktop_widgets.WidgetManager(self, self.monitor_service)
         theme.register_listener(self._on_theme_changed)
@@ -542,6 +583,7 @@ class TheGoldenCleanApp(ctk.CTk):
             self.after(5000, self._auto_clean_startup)
         # Mise à jour entièrement automatique (aucun clic requis, UAC seulement).
         self.after(2500, self._check_updates)
+        self.bind("<Escape>", self._on_escape)
         self.protocol("WM_DELETE_WINDOW", self._on_close)
 
     def _auto_clean_startup(self) -> None:
@@ -597,6 +639,9 @@ class TheGoldenCleanApp(ctk.CTk):
         self.storage_scanner.cancel()
         if self.duplicate_cancel is not None:
             self.duplicate_cancel.set()
+        if self.lan_server is not None:
+            self.lan_server.stop()
+            self.lan_server = None
         self.widget_manager.save()
         self.destroy()
 
@@ -604,10 +649,18 @@ class TheGoldenCleanApp(ctk.CTk):
     # Apparence : theme.apply_theme() est la fonction centralisée.
     # ==================================================================
     def _set_appearance(self, choice: str) -> None:
-        """Or / Clair, Or / Sombre ou Bleu Nuit (jamais pendant une opération)."""
+        """Or / Clair, Or / Sombre, Bleu Nuit ou Custom (jamais pendant une opération)."""
         mode = settings.normalize_appearance(choice)
         if mode == theme.current_mode() and config.APPEARANCE == mode:
             return
+        if mode == "Custom":
+            # Le bouton Custom applique aussi les couleurs choisies dans À propos.
+            self.custom_colors = settings.set_custom_colors(
+                self.custom_colors.get("custom_accent", settings.DEFAULTS["custom_accent"]),
+                self.custom_colors.get("custom_bg", settings.DEFAULTS["custom_bg"]),
+                self.custom_colors.get("custom_text", settings.DEFAULTS["custom_text"]),
+            )
+            self._refresh_custom_swatches()
         if self.cleaning_running or self.duplicate_scanning:
             messagebox.showinfo(
                 "Apparence",
@@ -657,6 +710,7 @@ class TheGoldenCleanApp(ctk.CTk):
             except Exception:
                 pass
             self._log_filter_timer = None
+        _refresh_font_constants()  # mêmes gardes, polices recalculées avant reconstruction
         # Ne détruire que la coquille : les Toplevel (widgets bureau) sont aussi
         # des enfants de la racine Tk et doivent être restaurés séparément.
         for name in ("sidebar", "content_root"):
@@ -678,6 +732,7 @@ class TheGoldenCleanApp(ctk.CTk):
         self.selected_duplicate = None
         self._build_sidebar()
         self._build_content()
+        self._apply_kiosk_state()
         self.show_view(self.current_view)
         self.widget_manager.retheme_all()
         if self.assistant_window is not None:
@@ -706,20 +761,20 @@ class TheGoldenCleanApp(ctk.CTk):
         )
         mark.pack(pady=(26, 12))
         ctk.CTkLabel(
-            mark, text="TGC", font=("Cascadia Mono", 19, "bold"),
+            mark, text="TGC", font=FONT_LOGO,
             text_color=COLORS["accent"],
         ).place(relx=0.5, rely=0.5, anchor="center")
 
         ctk.CTkLabel(
-            sidebar, text="The Golden Clean", font=("Segoe UI", 16, "bold"),
+            sidebar, text="The Golden Clean", font=FONT_BRAND,
             text_color=COLORS["text"],
         ).pack()
         ctk.CTkLabel(
-            sidebar, text=APP_TAGLINE, font=("Cascadia Mono", 10),
+            sidebar, text=APP_TAGLINE, font=FONT_CAPS,
             text_color=tint(COLORS["accent"], 0.8),
         ).pack(pady=(2, 2))
         ctk.CTkLabel(
-            sidebar, text=f"BUILD {VERSION} / GEEK EDITION", font=("Cascadia Mono", 9),
+            sidebar, text=f"BUILD {VERSION} / GEEK EDITION", font=FONT_TINY_MONO,
             text_color=COLORS["text_muted"],
         ).pack(pady=(0, 20))
 
@@ -742,7 +797,7 @@ class TheGoldenCleanApp(ctk.CTk):
         bottom = ctk.CTkFrame(sidebar, fg_color=COLORS["panel"], corner_radius=14)
         bottom.pack(fill="x", padx=12, pady=(0, 16), side="bottom")
         self.clock = ctk.CTkLabel(
-            bottom, text="--:--:--", font=("Cascadia Mono", 19, "bold"),
+            bottom, text="--:--:--", font=FONT_LOGO,
             text_color=COLORS["accent"],
         )
         self.clock.pack(anchor="w", padx=14, pady=(12, 0))
@@ -798,6 +853,14 @@ class TheGoldenCleanApp(ctk.CTk):
             text_color=COLORS["text_muted"],
         )
         self.header_stats.pack(side="left", padx=(0, 12))
+        # Bouton de sortie du mode kiosque : créé une fois par reconstruction,
+        # masqué tant que le mode kiosque est inactif (voir _apply_kiosk_state).
+        self.kiosk_exit_button = ctk.CTkButton(
+            status, text="QUITTER LE MODE KIOSQUE", font=FONT_SMALL, height=30,
+            fg_color=COLORS["danger"], hover_color=COLORS["danger_hover"],
+            text_color=COLORS["bg"], corner_radius=10,
+            command=self._exit_kiosk,
+        )
 
         ctk.CTkLabel(
             root,
@@ -868,6 +931,7 @@ class TheGoldenCleanApp(ctk.CTk):
             self._refresh_log()
         elif key == "tools":
             self._refresh_history()
+            self._refresh_filtered_files()
         elif key == "statistics":
             self._refresh_statistics()
         elif key == "dev":
@@ -1051,6 +1115,389 @@ class TheGoldenCleanApp(ctk.CTk):
                 fg_color=COLORS["accent"] if self.low_ink else COLORS["panel_light"],
                 text_color=COLORS["bg"] if self.low_ink else COLORS["text"],
             )
+
+    def _guard_visual_change(self) -> bool:
+        """Refuse toute reconstruction pendant un nettoyage ou un scan."""
+        if self.cleaning_running or self.duplicate_scanning:
+            messagebox.showinfo(
+                "Affichage",
+                "Nettoyage ou analyse en cours : attends la fin de l'opération.",
+                parent=self,
+            )
+            return False
+        return True
+
+    # ------------------------------------------------------------------
+    # Thème personnalisé (4e mode) et taille du texte
+    # ------------------------------------------------------------------
+    def _set_font_scale(self, scale) -> None:
+        """Persiste 1.0 / 1.15 / 1.30 puis reconstruit sous les gardes habituelles."""
+        if not self._guard_visual_change():
+            self._refresh_font_scale_buttons()
+            return
+        self.font_scale = settings.set_font_scale(scale)
+        _refresh_font_constants()
+        theme.apply_theme()  # notifie les listeners -> reconstruction différée
+        self._refresh_font_scale_buttons()
+        log(f"Échelle du texte : {self.font_scale:g} enregistrée.")
+
+    def _refresh_font_scale_buttons(self) -> None:
+        buttons = getattr(self, "font_scale_buttons", {})
+        for value, button in buttons.items():
+            selected = abs(float(value) - settings.get_font_scale()) < 0.001
+            button.configure(
+                fg_color=COLORS["accent"] if selected else COLORS["panel_light"],
+                text_color=COLORS["bg"] if selected else COLORS["text"],
+                border_width=1,
+                border_color=tint(COLORS["accent"], 0.5),
+            )
+
+    def _choose_custom_color(self, key: str) -> None:
+        """Sélecteur tkinter.colorchooser ; rien n'est appliqué avant APPLIQUER."""
+        titles = {
+            "custom_accent": "Accent personnalisé",
+            "custom_bg": "Fond personnalisé",
+            "custom_text": "Texte personnalisé",
+        }
+        chosen = colorchooser.askcolor(
+            color=self.custom_colors.get(key, settings.DEFAULTS[key]),
+            title=titles.get(key, "Couleur personnalisée"),
+            parent=self,
+        )
+        if not chosen or not chosen[1]:
+            return
+        color = settings.normalize_hex_color(chosen[1])
+        if not color:
+            messagebox.showerror("Couleur", "Format attendu : #RRGGBB.", parent=self)
+            return
+        self.custom_colors[key] = color
+        self._refresh_custom_swatches()
+
+    def _refresh_custom_swatches(self) -> None:
+        swatches = getattr(self, "custom_swatches", {})
+        for key, button in swatches.items():
+            color = self.custom_colors.get(key, settings.DEFAULTS[key])
+            button.configure(fg_color=color, hover_color=color)
+
+    def _apply_custom_theme(self) -> None:
+        """Valide les 3 couleurs #RRGGBB puis bascule en mode Custom."""
+        if not self._guard_visual_change():
+            return
+        self.custom_colors = settings.set_custom_colors(
+            self.custom_colors.get("custom_accent", settings.DEFAULTS["custom_accent"]),
+            self.custom_colors.get("custom_bg", settings.DEFAULTS["custom_bg"]),
+            self.custom_colors.get("custom_text", settings.DEFAULTS["custom_text"]),
+        )
+        self._refresh_custom_swatches()
+        theme.apply_theme("Custom", persist=True)
+        self._refresh_appearance_buttons()
+        log("Thème personnalisé appliqué (couleurs #RRGGBB validées).")
+
+    # ------------------------------------------------------------------
+    # Mode kiosque : plein écran réversible, jamais un verrouillage.
+    # ------------------------------------------------------------------
+    def _apply_kiosk_state(self) -> None:
+        """Cache la navigation et montre le bouton de sortie si kiosque actif."""
+        try:
+            if bool(self.attributes("-fullscreen")) != bool(self.kiosk_mode):
+                self.attributes("-fullscreen", bool(self.kiosk_mode))
+        except Exception:
+            pass
+        sidebar = getattr(self, "sidebar", None)
+        if sidebar is not None and self._alive(sidebar):
+            try:
+                sidebar.grid_remove() if self.kiosk_mode else sidebar.grid()
+            except Exception:
+                pass
+        button = getattr(self, "kiosk_exit_button", None)
+        if self._alive(button):
+            try:
+                if self.kiosk_mode:
+                    button.pack(side="right", padx=(8, 0))
+                else:
+                    button.pack_forget()
+            except Exception:
+                pass
+
+    def _refresh_kiosk_ui(self) -> None:
+        button = getattr(self, "kiosk_toggle_button", None)
+        if self._alive(button):
+            button.configure(
+                text=("MODE KIOSQUE : ON  (clic = OFF)"
+                      if self.kiosk_mode else "MODE KIOSQUE : OFF  (clic = ON)"),
+                fg_color=COLORS["danger"] if self.kiosk_mode else COLORS["panel_light"],
+                text_color=COLORS["bg"] if self.kiosk_mode else COLORS["text"],
+            )
+
+    def _toggle_kiosk(self) -> None:
+        """Bascule réversible. Aucun service Windows n'est modifié."""
+        enabled = not self.kiosk_mode
+        if enabled and not self._guard_visual_change():
+            return
+        self.kiosk_mode = settings.set_kiosk_mode(enabled)
+        self._apply_kiosk_state()
+        self._refresh_kiosk_ui()
+        log(
+            f"Mode kiosque : {'activé' if enabled else 'désactivé'} "
+            "(affichage seulement — pas un verrouillage de sécurité)."
+        )
+        if enabled:
+            messagebox.showinfo(
+                "Mode kiosque",
+                "Plein écran activé : Échap ou le bouton « QUITTER LE MODE KIOSQUE » "
+                "permettent de revenir en arrière.\n\n"
+                "Ce n'est PAS un verrouillage de sécurité : Windows reste accessible "
+                "(Alt+Tab). Defender, antivirus, pare-feu, nettoyage et monitoring "
+                "restent inchangés.",
+                parent=self,
+            )
+
+    def _exit_kiosk(self) -> None:
+        if not self.kiosk_mode:
+            return
+        if not messagebox.askyesno(
+            "Quitter le mode kiosque",
+            "Le mode kiosque est un simple plein écran, PAS un verrouillage : "
+            "Windows reste accessible (Alt+Tab).\n\nQuitter le mode kiosque ?",
+            parent=self,
+        ):
+            return
+        self.kiosk_mode = settings.set_kiosk_mode(False)
+        self._apply_kiosk_state()
+        self._refresh_kiosk_ui()
+        log("Mode kiosque quitté (confirmation utilisateur).")
+
+    def _on_escape(self, _event=None) -> None:
+        if self.kiosk_mode:
+            self._exit_kiosk()
+
+    # ------------------------------------------------------------------
+    # Filtres de fichiers (appliqués aux résultats réels des scans)
+    # ------------------------------------------------------------------
+    def _apply_file_filters(self) -> None:
+        try:
+            filters = file_filters.parse_filters(
+                self.filter_include_var.get(),
+                self.filter_exclude_var.get(),
+                self.filter_min_var.get(),
+                self.filter_age_var.get(),
+            )
+        except ValueError as exc:
+            messagebox.showerror("Filtres", str(exc), parent=self)
+            return
+        self.file_filter = filters
+        self._render_duplicate_rows()
+        self._refresh_filtered_files()
+        log(f"Filtres de fichiers appliqués : {filters.describe()}.")
+
+    def _reset_file_filters(self) -> None:
+        self.filter_include_var.set("")
+        self.filter_exclude_var.set("")
+        self.filter_min_var.set("0")
+        self.filter_age_var.set("")
+        self.file_filter = file_filters.FileFilters()
+        self._render_duplicate_rows()
+        self._refresh_filtered_files()
+        log("Filtres de fichiers réinitialisés (tous les résultats affichés).")
+
+    def _refresh_filtered_files(self) -> None:
+        if not hasattr(self, "filtered_files_list"):
+            return
+        snapshot = self.storage_scanner.snapshot()
+        items = list(snapshot.large_files)
+        kept = file_filters.filter_files(items, self.file_filter)
+        large = sorted(kept, key=lambda item: item.get("size", 0), reverse=True)[:60]
+        old = sorted(kept, key=lambda item: str(item.get("modified", "")))[:60]
+
+        def row(item: dict) -> dict:
+            return {
+                "name": str(item.get("name", "")),
+                "size": utils.format_size(item.get("size", 0)),
+                "modified": str(item.get("modified", "")),
+                "_path": str(item.get("path", "")),
+            }
+
+        self.filtered_files_list.set_rows([row(item) for item in large])
+        self.old_files_list.set_rows([row(item) for item in old])
+        empty = (
+            "Aucun résultat du scan ne correspond aux filtres. "
+            "Le scan doit avoir été lancé depuis l'onglet STOCKAGE."
+            if not kept else ""
+        )
+        for label in (getattr(self, "filtered_empty_label", None),
+                      getattr(self, "old_empty_label", None)):
+            if self._alive(label):
+                label.configure(text=empty)
+        status = getattr(self, "filter_status", None)
+        if self._alive(status):
+            status.configure(
+                text=(
+                    f"Fichiers affichés : {len(kept)} / {len(items)} du scan  ·  "
+                    f"doublons affichés : {len(self.duplicate_filtered)} / "
+                    f"{len(self.duplicate_groups)} groupes  ·  {self.file_filter.describe()}"
+                    + ("" if kept else "  ·  état vide : aucun fichier correspondant.")
+                )
+            )
+
+    # ------------------------------------------------------------------
+    # Synchronisation locale LAN (boutons explicites uniquement)
+    # ------------------------------------------------------------------
+    def _refresh_lan_ui(self) -> None:
+        label = getattr(self, "lan_status_label", None)
+        if self._alive(label):
+            running = self.lan_server is not None and self.lan_server.running
+            if running and self.lan_server is not None:
+                text = (
+                    f"SERVEUR ACTIF — http://{self.lan_server.host}:{self.lan_server.port}  ·  "
+                    "jeton affiché une seule fois au démarrage (non sauvegardé)."
+                )
+            else:
+                text = "SERVEUR ARRÊTÉ — aucun port ouvert, aucun envoi automatique."
+            label.configure(text=text)
+        start = getattr(self, "lan_start_button", None)
+        if self._alive(start):
+            start.configure(
+                text=("ARRÊTER LE SERVEUR" if self.lan_server and self.lan_server.running
+                      else "DÉMARRER LE SERVEUR")
+            )
+
+    def _lan_start(self) -> None:
+        if self.lan_server is not None and self.lan_server.running:
+            messagebox.showinfo("LAN", "Le serveur local est déjà actif.", parent=self)
+            return
+        try:
+            host = lan_sync.validate_host(self.lan_host_var.get())
+            port = lan_sync.validate_port(self.lan_port_var.get())
+            server = lan_sync.LanServer(host, port)
+            server.start()
+        except (ValueError, OSError) as exc:
+            log(f"LAN : démarrage impossible ({exc})", "WARNING")
+            messagebox.showerror("LAN", f"Démarrage impossible :\n{exc}", parent=self)
+            return
+        self.lan_server = server
+        self._refresh_lan_ui()
+        messagebox.showinfo(
+            "Serveur LAN local",
+            f"Serveur actif sur http://{server.host}:{server.port}\n\n"
+            f"JETON (affiché une seule fois, jamais sauvegardé) :\n{server.token}\n\n"
+            "Les pairs doivent envoyer l'en-tête X-TGC-Token. "
+            "Aucun journal, secret ou fichier système n'est partagé.\n"
+            "Notez-le maintenant : il ne sera plus réaffiché.",
+            parent=self,
+        )
+        log(f"LAN : serveur local démarré sur {server.host}:{server.port} (jeton non journalisé).")
+
+    def _lan_stop(self) -> None:
+        if self.lan_server is not None:
+            self.lan_server.stop()
+            self.lan_server = None
+            log("LAN : serveur local arrêté.")
+        self._refresh_lan_ui()
+
+    def _lan_peer(self) -> tuple[str, int, str] | None:
+        try:
+            host = lan_sync.validate_host(self.lan_peer_host_var.get())
+            port = lan_sync.validate_port(self.lan_peer_port_var.get())
+            token = str(self.lan_peer_token_var.get() or "").strip()
+            if len(token) < 16:
+                raise ValueError("Jeton du pair trop court (16 caractères minimum).")
+            return host, port, token
+        except ValueError as exc:
+            messagebox.showerror("LAN", str(exc), parent=self)
+            return None
+
+    def _lan_after_apply(self) -> None:
+        """Resynchronise l'état mémoire après une écriture distante validée."""
+        self.preferences = settings.load()
+        self.font_scale = settings.get_font_scale()
+        self.custom_colors = settings.get_custom_colors()
+        self.kiosk_mode = settings.get_kiosk_mode()
+        self.low_ink = settings.get_low_ink()
+        self.performance_mode = settings.get_performance_mode()
+        self.low_ink_var.set(self.low_ink)
+        self.performance_var.set(self.performance_mode)
+        modernui.set_low_ink(self.low_ink)
+        modernui.set_performance_mode(self.performance_mode)
+        desktop_widgets.set_low_ink(self.low_ink)
+        desktop_widgets.set_performance_mode(self.performance_mode)
+        _refresh_font_constants()
+        theme.apply_theme()  # reconstruction différée avec les mêmes gardes
+        self._refresh_kiosk_ui()
+
+    def _lan_pull(self) -> None:
+        peer = self._lan_peer()
+        if peer is None:
+            return
+        host, port, token = peer
+        try:
+            data = lan_sync.pull(host, port, token)
+        except Exception as exc:
+            log(f"LAN : pull impossible ({exc})", "WARNING")
+            messagebox.showerror("LAN — PULL", f"Récupération impossible :\n{exc}", parent=self)
+            return
+        counts = (
+            f"{len(data['settings'])} réglage(s), {len(data['profiles'])} profil(s), "
+            f"{len(data['history'])} entrée(s) d'historique."
+        )
+        if not messagebox.askyesno(
+            "LAN — PULL (écrasement)",
+            f"Pair : {host}:{port}\n\nDonnées reçues et validées : {counts}\n\n"
+            "Les réglages, profils et l'historique LOCAUX seront remplacés. "
+            "Une sauvegarde préalable sera créée via preferences_io dans "
+            "%APPDATA%\\The Golden Clean\\backups\\lan_sync.\n\n"
+            "Aucun journal, secret ou fichier système n'est transféré.\nConfirmer ?",
+            parent=self,
+        ):
+            log("LAN : pull annulé par l'utilisateur.")
+            return
+        try:
+            result = lan_sync.apply_payload(data)
+        except Exception as exc:
+            log(f"LAN : application du pull impossible ({exc})", "WARNING")
+            messagebox.showerror("LAN — PULL", f"Écriture impossible :\n{exc}", parent=self)
+            return
+        self._lan_after_apply()
+        messagebox.showinfo(
+            "LAN — PULL",
+            f"Import LAN terminé : {counts}\nSauvegarde : {result['backup_dir']}",
+            parent=self,
+        )
+        log(f"LAN : pull appliqué depuis {host}:{port} (sauvegarde préalable).")
+
+    def _lan_push(self) -> None:
+        peer = self._lan_peer()
+        if peer is None:
+            return
+        host, port, token = peer
+        try:
+            payload = lan_sync.local_payload()
+            lan_sync.validate_payload(payload)
+        except ValueError as exc:
+            log(f"LAN : push local invalide ({exc})", "WARNING")
+            messagebox.showerror("LAN — PUSH", f"Données locales invalides :\n{exc}", parent=self)
+            return
+        counts = (
+            f"{len(payload['settings'])} réglage(s), {len(payload['profiles'])} profil(s), "
+            f"{len(payload['history'])} entrée(s) d'historique."
+        )
+        if not messagebox.askyesno(
+            "LAN — PUSH (envoi explicite)",
+            f"Pair : {host}:{port}\n\nDonnées envoyées : {counts}\n\n"
+            "Le pair remplacera ses réglages, profils et son historique après "
+            "sauvegarde préalable. Aucun envoi automatique, aucun journal ni secret.\n"
+            "Confirmer l'envoi ?",
+            parent=self,
+        ):
+            log("LAN : push annulé par l'utilisateur.")
+            return
+        try:
+            lan_sync.push(host, port, token, payload)
+        except Exception as exc:
+            log(f"LAN : push impossible ({exc})", "WARNING")
+            messagebox.showerror("LAN — PUSH", f"Envoi impossible :\n{exc}", parent=self)
+            return
+        messagebox.showinfo("LAN — PUSH", f"Envoi accepté par {host}:{port}.", parent=self)
+        log(f"LAN : push accepté par {host}:{port}.")
 
     def _export_preferences(self) -> None:
         """Exporte uniquement les préférences utilisateur (jamais le journal)."""
@@ -2318,7 +2765,7 @@ class TheGoldenCleanApp(ctk.CTk):
             )
             name.pack(fill="x", padx=10, pady=(8, 2))
             detail = ctk.CTkLabel(
-                card, text="—", font=("Cascadia Mono", 10),
+                card, text="—", font=FONT_CAPS,
                 text_color=COLORS["text"], anchor="w",
             )
             detail.pack(fill="x", padx=10)
@@ -2851,7 +3298,200 @@ class TheGoldenCleanApp(ctk.CTk):
             row_height=30, height=210,
             on_select=self._on_duplicate_select,
         )
-        self.duplicate_list.grid(row=4, column=0, sticky="ew", padx=10, pady=(0, 12))
+        self.duplicate_list.grid(row=4, column=0, sticky="ew", padx=10, pady=(0, 4))
+        self.duplicate_count_label = ctk.CTkLabel(
+            dup_card, text="", font=FONT_SMALL,
+            text_color=COLORS["text_muted"], anchor="w",
+        )
+        self.duplicate_count_label.grid(row=5, column=0, sticky="ew", padx=20, pady=(0, 12))
+
+        # --------------------------------------------------------------
+        # Filtres réels : aucun nouveau scan, uniquement les résultats
+        # déjà calculés (StorageScanner + doublons).
+        # --------------------------------------------------------------
+        filter_card = ctk.CTkFrame(
+            scroll, fg_color=COLORS["panel"], corner_radius=20,
+            border_width=1, border_color=COLORS["border"],
+        )
+        filter_card.pack(fill="x", padx=24, pady=12)
+        filter_card.grid_columnconfigure((0, 1, 2, 3), weight=1)
+        ctk.CTkLabel(
+            filter_card, text="FILTRES DE FICHIERS — RÉSULTATS DU SCAN",
+            font=FONT_H2, text_color=COLORS["text"],
+        ).grid(row=0, column=0, columnspan=4, sticky="w", padx=20, pady=(16, 4))
+        ctk.CTkLabel(
+            filter_card,
+            text=(
+                "S'appliquent aux fichiers déjà trouvés par STOCKAGE et aux groupes de doublons. "
+                "Aucune valeur n'est estimée ; la taille et la date viennent du scan ou du "
+                "système de fichiers. Whitelist et Corbeille inchangées."
+            ),
+            font=FONT_SMALL, text_color=COLORS["text_muted"],
+            justify="left", anchor="w",
+        ).grid(row=1, column=0, columnspan=4, sticky="w", padx=20, pady=(0, 10))
+        for column, (label, variable, placeholder) in enumerate(
+            (
+                ("EXTENSIONS À INCLURE", self.filter_include_var, ".jpg,.png,.apk"),
+                ("EXTENSIONS À EXCLURE", self.filter_exclude_var, ".tmp,.log"),
+                ("TAILLE MIN (Mo)", self.filter_min_var, "0"),
+                ("ÂGE MAX (jours)", self.filter_age_var, "30"),
+            )
+        ):
+            ctk.CTkLabel(
+                filter_card, text=label, font=FONT_SMALL,
+                text_color=COLORS["text_muted"], anchor="w",
+            ).grid(row=2, column=column, sticky="ew", padx=(20 if column == 0 else 8, 8))
+            ctk.CTkEntry(
+                filter_card, textvariable=variable, placeholder_text=placeholder,
+                height=34, font=FONT_SMALL,
+                fg_color=COLORS["bg"], border_color=COLORS["border"],
+                text_color=COLORS["text"], corner_radius=10,
+            ).grid(row=3, column=column, sticky="ew", padx=(20 if column == 0 else 8, 8), pady=(0, 8))
+        filter_actions = ctk.CTkFrame(filter_card, fg_color="transparent")
+        filter_actions.grid(row=4, column=0, columnspan=4, sticky="ew", padx=20, pady=(0, 8))
+        ctk.CTkButton(
+            filter_actions, text="APPLIQUER LES FILTRES", font=FONT_SMALL, height=32,
+            fg_color=COLORS["accent"], hover_color=COLORS["accent_hover"],
+            text_color=COLORS["bg"], command=self._apply_file_filters,
+        ).pack(side="left", padx=(0, 8))
+        ctk.CTkButton(
+            filter_actions, text="RÉINITIALISER", font=FONT_SMALL, height=32,
+            fg_color=COLORS["panel_light"], border_width=1,
+            border_color=COLORS["border"], text_color=COLORS["text"],
+            command=self._reset_file_filters,
+        ).pack(side="left")
+        self.filter_status = ctk.CTkLabel(
+            filter_card, text="", font=FONT_SMALL,
+            text_color=COLORS["accent"], anchor="w",
+        )
+        self.filter_status.grid(row=5, column=0, columnspan=4, sticky="ew", padx=20, pady=(0, 10))
+        filtered_lists = ctk.CTkFrame(filter_card, fg_color="transparent")
+        filtered_lists.grid(row=6, column=0, columnspan=4, sticky="ew", padx=12, pady=(0, 12))
+        filtered_lists.grid_columnconfigure((0, 1), weight=1)
+        for column, (title, attribute) in enumerate(
+            (("GROS FICHIERS FILTRÉS", "filtered_files_list"),
+             ("ANCIENS FICHIERS FILTRÉS", "old_files_list"))
+        ):
+            frame = ctk.CTkFrame(
+                filtered_lists, fg_color=COLORS["bg"], corner_radius=14,
+                border_width=1, border_color=COLORS["border"],
+            )
+            frame.grid(row=0, column=column, sticky="nsew", padx=(0 if column == 0 else 8, 0))
+            frame.grid_columnconfigure(0, weight=1)
+            ctk.CTkLabel(
+                frame, text=title, font=FONT_H3, text_color=COLORS["text"], anchor="w",
+            ).grid(row=0, column=0, sticky="ew", padx=12, pady=(10, 2))
+            empty_label = ctk.CTkLabel(
+                frame, text="", font=FONT_SMALL,
+                text_color=COLORS["text_muted"], anchor="w",
+            )
+            empty_label.grid(row=1, column=0, sticky="ew", padx=12)
+            setattr(self, "filtered_empty_label" if column == 0 else "old_empty_label", empty_label)
+            listing = ModernList(
+                frame,
+                columns=[
+                    {"key": "name", "label": "FICHIER"},
+                    {"key": "size", "label": "TAILLE", "width": 90},
+                    {"key": "modified", "label": "MODIFIÉ", "width": 100},
+                ],
+                row_height=28, height=170,
+            )
+            listing.grid(row=2, column=0, sticky="ew", padx=6, pady=(2, 10))
+            setattr(self, attribute, listing)
+
+        # --------------------------------------------------------------
+        # Synchronisation locale LAN — aucun envoi automatique.
+        # --------------------------------------------------------------
+        lan_card = ctk.CTkFrame(
+            scroll, fg_color=COLORS["panel"], corner_radius=20,
+            border_width=1, border_color=COLORS["border"],
+        )
+        lan_card.pack(fill="x", padx=24, pady=12)
+        lan_card.grid_columnconfigure((0, 1, 2), weight=1)
+        ctk.CTkLabel(
+            lan_card, text="SYNC LOCALE LAN — PC ↔ ANDROID", font=FONT_H2,
+            text_color=COLORS["text"],
+        ).grid(row=0, column=0, columnspan=3, sticky="w", padx=20, pady=(16, 4))
+        ctk.CTkLabel(
+            lan_card,
+            text=(
+                "Serveur HTTP local sur une IP privée, avec jeton aléatoire affiché une seule fois "
+                "(en-tête X-TGC-Token). Uniquement settings / profils / historique : jamais le "
+                "journal, les secrets ou des fichiers système. Aucune découverte Internet, aucun "
+                "envoi automatique. PULL et PUSH demandent confirmation et sauvegardent avant "
+                "écrasement. Ce n'est PAS un contrôle à distance."
+            ),
+            font=FONT_SMALL, text_color=COLORS["text_muted"],
+            justify="left", anchor="w",
+        ).grid(row=1, column=0, columnspan=3, sticky="w", padx=20, pady=(0, 10))
+        for column, (label, variable, placeholder) in enumerate(
+            (("IP LOCALE (SERVEUR)", self.lan_host_var, "192.168.1.10"),
+             ("PORT", self.lan_port_var, "8420"),
+             ("", None, ""))
+        ):
+            if variable is None:
+                continue
+            ctk.CTkLabel(
+                lan_card, text=label, font=FONT_SMALL,
+                text_color=COLORS["text_muted"], anchor="w",
+            ).grid(row=2, column=column, sticky="ew", padx=(20 if column == 0 else 8, 8))
+            ctk.CTkEntry(
+                lan_card, textvariable=variable, placeholder_text=placeholder,
+                height=32, font=FONT_SMALL, fg_color=COLORS["bg"],
+                border_color=COLORS["border"], text_color=COLORS["text"],
+                corner_radius=10,
+            ).grid(row=3, column=column, sticky="ew", padx=(20 if column == 0 else 8, 8))
+        self.lan_start_button = ctk.CTkButton(
+            lan_card, text="DÉMARRER LE SERVEUR", font=FONT_SMALL, height=32,
+            fg_color=tint(COLORS["green"], 0.18), border_width=1,
+            border_color=tint(COLORS["green"], 0.45), text_color=COLORS["green"],
+            command=self._lan_start,
+        )
+        self.lan_start_button.grid(row=4, column=0, sticky="w", padx=20, pady=(10, 4))
+        ctk.CTkButton(
+            lan_card, text="ARRÊTER LE SERVEUR", font=FONT_SMALL, height=32,
+            fg_color=COLORS["panel_light"], border_width=1,
+            border_color=COLORS["border"], text_color=COLORS["text"],
+            command=self._lan_stop,
+        ).grid(row=4, column=1, sticky="w", padx=8, pady=(10, 4))
+        self.lan_status_label = ctk.CTkLabel(
+            lan_card, text="", font=FONT_SMALL,
+            text_color=COLORS["text_muted"], anchor="w",
+        )
+        self.lan_status_label.grid(row=5, column=0, columnspan=3, sticky="ew", padx=20, pady=(0, 10))
+        ctk.CTkLabel(
+            lan_card, text="PAIR — IP / PORT / JETON", font=FONT_H3,
+            text_color=COLORS["text"], anchor="w",
+        ).grid(row=6, column=0, columnspan=3, sticky="w", padx=20, pady=(4, 6))
+        for column, (label, variable, placeholder) in enumerate(
+            (("IP DU PAIR", self.lan_peer_host_var, "192.168.1.11"),
+             ("PORT DU PAIR", self.lan_peer_port_var, "8420"),
+             ("JETON DU PAIR", self.lan_peer_token_var, "jeton affiché par le pair"))
+        ):
+            ctk.CTkLabel(
+                lan_card, text=label, font=FONT_SMALL,
+                text_color=COLORS["text_muted"], anchor="w",
+            ).grid(row=7, column=column, sticky="ew", padx=(20 if column == 0 else 8, 8))
+            ctk.CTkEntry(
+                lan_card, textvariable=variable, placeholder_text=placeholder,
+                height=32, font=FONT_SMALL, fg_color=COLORS["bg"],
+                border_color=COLORS["border"], text_color=COLORS["text"],
+                corner_radius=10, show="*" if column == 2 else "",
+            ).grid(row=8, column=column, sticky="ew", padx=(20 if column == 0 else 8, 8))
+        lan_actions = ctk.CTkFrame(lan_card, fg_color="transparent")
+        lan_actions.grid(row=9, column=0, columnspan=3, sticky="ew", padx=20, pady=(12, 16))
+        ctk.CTkButton(
+            lan_actions, text="PULL (RECEVOIR)", font=FONT_SMALL, height=34,
+            fg_color=COLORS["accent"], hover_color=COLORS["accent_hover"],
+            text_color=COLORS["bg"], command=self._lan_pull,
+        ).pack(side="left", padx=(0, 8))
+        ctk.CTkButton(
+            lan_actions, text="PUSH (ENVOYER)", font=FONT_SMALL, height=34,
+            fg_color=tint(COLORS["green"], 0.18), border_width=1,
+            border_color=tint(COLORS["green"], 0.45), text_color=COLORS["green"],
+            command=self._lan_push,
+        ).pack(side="left")
+        self._refresh_lan_ui()
 
         info = ctk.CTkFrame(
             scroll, fg_color=COLORS["panel"], corner_radius=20,
@@ -3147,6 +3787,7 @@ class TheGoldenCleanApp(ctk.CTk):
         self.duplicate_groups = groups or []
         self.selected_duplicate = None
         self._render_duplicate_rows()
+        self._refresh_filtered_files()
         self._flush_pending_rebuild()
         if error:
             self.duplicate_status.configure(text=f"ÉCHEC — {error}")
@@ -3167,8 +3808,14 @@ class TheGoldenCleanApp(ctk.CTk):
             )
 
     def _render_duplicate_rows(self) -> None:
+        # Les filtres ne recalculent rien : ils ne font que masquer des groupes
+        # déjà obtenus par le scan (SHA-256 + tailles réelles).
+        groups, _visible, _total = file_filters.filter_duplicate_groups(
+            self.duplicate_groups, self.file_filter
+        )
+        self.duplicate_filtered = groups
         rows = []
-        for index, group in enumerate(self.duplicate_groups):
+        for index, group in enumerate(groups):
             paths = group.get("paths") or []
             rows.append(
                 {
@@ -3181,6 +3828,14 @@ class TheGoldenCleanApp(ctk.CTk):
                 }
             )
         self.duplicate_list.set_rows(rows)
+        count_label = getattr(self, "duplicate_count_label", None)
+        if self._alive(count_label):
+            count_label.configure(
+                text=(
+                    f"Groupes affichés : {len(groups)} / {len(self.duplicate_groups)}"
+                    + ("" if groups else "  ·  état vide : aucun groupe ne correspond aux filtres.")
+                )
+            )
 
     def _on_duplicate_select(self, row: dict) -> None:
         index = row.get("_index")
@@ -3189,13 +3844,18 @@ class TheGoldenCleanApp(ctk.CTk):
     def _recycle_duplicates(self) -> None:
         """Envoie les copies surnuméraires à la corbeille après résumé exact."""
         index = self.selected_duplicate
-        if index is None or not 0 <= index < len(self.duplicate_groups):
+        if index is None or not 0 <= index < len(self.duplicate_filtered):
             messagebox.showinfo(
                 "Doublons", "Sélectionne un groupe dans la liste.", parent=self
             )
             return
-        group = self.duplicate_groups[index]
-        paths = [str(item) for item in group.get("paths", [])]
+        shown = self.duplicate_filtered[index]
+        source_index = int(shown.get("_source_index", -1))
+        if not 0 <= source_index < len(self.duplicate_groups):
+            return
+        group = self.duplicate_groups[source_index]
+        # On n'envoie à la corbeille que les copies restant visibles après filtrage.
+        paths = list(shown.get("paths") or [])
         if len(paths) < 2:
             return
         keep, redundant = paths[0], paths[1:]
@@ -3261,9 +3921,17 @@ class TheGoldenCleanApp(ctk.CTk):
                 f"({utils.format_size(total)} récupérables).",
                 parent=self,
             )
-        self.duplicate_groups.pop(index)
+        remaining = [
+            item for item in (group.get("paths") or []) if str(item) not in redundant
+        ]
+        if len(remaining) >= 2:
+            group["paths"] = remaining
+            group["count"] = len(remaining)
+        else:
+            self.duplicate_groups.pop(source_index)
         self.selected_duplicate = None
         self._render_duplicate_rows()
+        self._refresh_filtered_files()
         self.duplicate_status.configure(
             text=f"{len(self.duplicate_groups)} groupe(s) restant(s) après envoi à la corbeille."
         )
@@ -3479,25 +4147,25 @@ class TheGoldenCleanApp(ctk.CTk):
         card.grid(row=0, column=0, sticky="ew")
         card.grid_columnconfigure(0, weight=1)
         ctk.CTkLabel(
-            card, text="TGC", font=("Cascadia Mono", 42, "bold"),
+            card, text="TGC", font=FONT_HERO,
             text_color=COLORS["accent"],
         ).pack(pady=(26, 6))
         ctk.CTkLabel(
-            card, text="The Golden Clean", font=("Segoe UI", 24, "bold"),
+            card, text="The Golden Clean", font=FONT_HERO_UI,
             text_color=COLORS["text"],
         ).pack()
         ctk.CTkLabel(
-            card, text=APP_TAGLINE, font=("Cascadia Mono", 12),
+            card, text=APP_TAGLINE, font=FONT_MONO_MID,
             text_color=tint(COLORS["accent"], 0.8),
         ).pack(pady=(2, 4))
         ctk.CTkLabel(
-            card, text=f"BUILD {VERSION}  ·  GEEK EDITION", font=("Cascadia Mono", 10),
+            card, text=f"BUILD {VERSION}  ·  GEEK EDITION", font=FONT_CAPS,
             text_color=COLORS["text_muted"],
         ).pack(pady=(0, 12))
         ctk.CTkButton(
             card,
             text="VÉRIFIER LES MISES À JOUR",
-            font=("Segoe UI", 12, "bold"),
+            font=FONT_BUTTON,
             fg_color=COLORS["accent"],
             hover_color=COLORS["accent_hover"],
             text_color=COLORS["bg"],
@@ -3509,9 +4177,10 @@ class TheGoldenCleanApp(ctk.CTk):
             "Télémétrie temps réel : CPU · RAM · GPU · Réseau · Disque",
             f"{len(cleaner.get_tasks())} modules de nettoyage certifiés sûrs",
             "Historique réel de l'espace libéré + statistiques 30 jours",
-            "Or / Clair, Or / Sombre et Bleu Nuit au choix",
+            "Or / Clair, Or / Sombre, Bleu Nuit et thème Custom au choix",
+            "Texte agrandi (100 / 115 / 130 %) et mode kiosque réversible",
             "Assistant guidé et mode performance (rendu uniquement)",
-            "Profils de nettoyage, faible encre et import/export des réglages",
+            "Profils, faible encre, filtres de scan et sync LAN manuelle",
             "Windows 10 / 11  ·  moteur de monitoring séparé",
         ):
             ctk.CTkLabel(
@@ -3524,10 +4193,11 @@ class TheGoldenCleanApp(ctk.CTk):
         appearance_row = ctk.CTkFrame(card, fg_color="transparent")
         self.appearance_buttons: dict[str, ctk.CTkButton] = {}
         for label, mode in (
-            ("Or / Clair", "Light"), ("Or / Sombre", "Dark"), ("Bleu Nuit", "Night"),
+            ("Or / Clair", "Light"), ("Or / Sombre", "Dark"),
+            ("Bleu Nuit", "Night"), ("Custom", "Custom"),
         ):
             button = ctk.CTkButton(
-                appearance_row, text=label, width=130, height=34, font=FONT_BODY,
+                appearance_row, text=label, width=110, height=34, font=FONT_BODY,
                 command=lambda selected_mode=mode: self._set_appearance(selected_mode),
             )
             button.pack(side="left", padx=(0, 8))
@@ -3538,6 +4208,75 @@ class TheGoldenCleanApp(ctk.CTk):
             card,
             text="Choix enregistré dans settings.json — conservé au prochain démarrage.",
             font=FONT_SMALL, text_color=COLORS["text_muted"],
+        ).pack(pady=(0, 12))
+
+        ctk.CTkLabel(
+            card, text="THÈME PERSONNALISÉ (CUSTOM)", font=FONT_H3,
+            text_color=COLORS["text"],
+        ).pack(pady=(4, 6))
+        custom_row = ctk.CTkFrame(card, fg_color="transparent")
+        self.custom_swatches: dict[str, ctk.CTkButton] = {}
+        for key, label in (
+            ("custom_accent", "ACCENT"), ("custom_bg", "FOND"), ("custom_text", "TEXTE"),
+        ):
+            swatch = ctk.CTkButton(
+                custom_row, text=label, width=110, height=34, font=FONT_SMALL,
+                command=lambda color_key=key: self._choose_custom_color(color_key),
+            )
+            swatch.pack(side="left", padx=(0, 8))
+            self.custom_swatches[key] = swatch
+        self._refresh_custom_swatches()
+        custom_row.pack(pady=(0, 6))
+        ctk.CTkButton(
+            card, text="APPLIQUER LE THÈME CUSTOM", height=32, width=260,
+            font=FONT_SMALL, corner_radius=10,
+            fg_color=COLORS["accent"], hover_color=COLORS["accent_hover"],
+            text_color=COLORS["bg"], command=self._apply_custom_theme,
+        ).pack(pady=(0, 4))
+        ctk.CTkLabel(
+            card,
+            text="Couleurs #RRGGBB validées, dégradés calculés à partir du fond choisi. "
+                 "Compatible avec faible encre, performance et les 3 thèmes d'origine.",
+            font=FONT_SMALL, text_color=COLORS["text_muted"],
+            justify="left", anchor="w",
+        ).pack(pady=(0, 12))
+
+        ctk.CTkLabel(
+            card, text="TAILLE DU TEXTE", font=FONT_H3, text_color=COLORS["text"]
+        ).pack(pady=(4, 6))
+        font_row = ctk.CTkFrame(card, fg_color="transparent")
+        self.font_scale_buttons: dict[float, ctk.CTkButton] = {}
+        for scale, label in ((1.0, "100 %"), (1.15, "115 %"), (1.30, "130 %")):
+            button = ctk.CTkButton(
+                font_row, text=label, width=90, height=32, font=FONT_SMALL,
+                command=lambda value=scale: self._set_font_scale(value),
+            )
+            button.pack(side="left", padx=(0, 8))
+            self.font_scale_buttons[scale] = button
+        self._refresh_font_scale_buttons()
+        font_row.pack(pady=(0, 4))
+        ctk.CTkLabel(
+            card, text="Appliqué après reconstruction sécurisée (jamais pendant un nettoyage).",
+            font=FONT_SMALL, text_color=COLORS["text_muted"],
+        ).pack(pady=(0, 12))
+
+        ctk.CTkLabel(
+            card, text="MODE KIOSQUE", font=FONT_H3, text_color=COLORS["text"]
+        ).pack(pady=(4, 6))
+        self.kiosk_toggle_button = ctk.CTkButton(
+            card, text="MODE KIOSQUE : OFF  (clic = ON)", height=34, width=300,
+            font=FONT_SMALL, corner_radius=10, command=self._toggle_kiosk,
+        )
+        self._refresh_kiosk_ui()
+        self.kiosk_toggle_button.pack(pady=(0, 4))
+        ctk.CTkLabel(
+            card,
+            text="Plein écran, navigation masquée, sortie par Échap ou bouton dédié avec "
+                 "confirmation. Ce n'est PAS un verrouillage de sécurité : Windows reste "
+                 "accessible (Alt+Tab). Defender, antivirus, pare-feu, nettoyage et "
+                 "monitoring restent inchangés.",
+            font=FONT_SMALL, text_color=COLORS["text_muted"],
+            justify="left", anchor="w",
         ).pack(pady=(0, 12))
 
         ctk.CTkLabel(
@@ -3615,7 +4354,7 @@ class TheGoldenCleanApp(ctk.CTk):
 
         ctk.CTkLabel(
             card, text="FLUIDE. PROPRE. SÉCURISÉ.  —  YOUSSEF",
-            font=("Cascadia Mono", 11), text_color=COLORS["accent"],
+            font=FONT_MONO, text_color=COLORS["accent"],
         ).pack(pady=(16, 24))
 
     # ==================================================================
@@ -3770,7 +4509,7 @@ class TheGoldenCleanApp(ctk.CTk):
         if not _dev_semver_ok(pc_new) or not _dev_semver_ok(android_new):
             messagebox.showerror(
                 "Versions",
-                "Utilise une version stable au format X.Y.Z (ex. 5.0.0).\n"
+                "Utilise une version stable au format X.Y.Z (ex. 5.1.0).\n"
                 "Aucun suffixe bêta / rc n'est accepté.",
                 parent=self,
             )
@@ -4102,7 +4841,7 @@ class TheGoldenCleanApp(ctk.CTk):
         ).pack(side="left")
         ctk.CTkEntry(
             version_row, textvariable=self.dev_pc_next_var, width=110, height=34,
-            font=FONT_SMALL, placeholder_text="5.0.0",
+            font=FONT_SMALL, placeholder_text="5.1.0",
         ).pack(side="left", padx=(6, 14))
         ctk.CTkLabel(
             version_row, text="ANDROID", font=FONT_SMALL, text_color=COLORS["text_muted"]

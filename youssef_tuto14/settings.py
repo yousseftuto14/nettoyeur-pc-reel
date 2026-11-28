@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 from datetime import date
 
 from . import config
@@ -13,23 +14,101 @@ DEFAULTS = {
     "auto_clean": False,
     "last_auto_clean": "",
     "show_widgets_on_start": True,
-    # "Light" (Or / Clair), "Dark" (Or / Sombre), "Night" (Bleu Nuit)
+    # "Light" (Or / Clair), "Dark" (Or / Sombre), "Night" (Bleu Nuit),
+    # "Custom" (couleurs choisies par l'utilisateur dans À propos).
     "appearance": "Light",
     "performance_mode": False,  # rendu allégé uniquement, jamais le nettoyage
     "low_ink": False,           # rendu plat sans dégradés/halos/transparences
+    "custom_accent": "#B78000",  # or profond (même valeur que la palette Light)
+    "custom_bg": "#FAF6EA",      # ivoire clair
+    "custom_text": "#3A2E10",    # texte lisible sur l'ivoire
+    "font_scale": 1.0,           # 1.0 / 1.15 / 1.30, jamais au-delà
+    "kiosk_mode": False,         # plein écran réversible, PAS un verrouillage
 }
 
-APPEARANCE_MODES = ("Light", "Dark", "Night")
+APPEARANCE_MODES = ("Light", "Dark", "Night", "Custom")
+FONT_SCALES = (1.0, 1.15, 1.30)
+HEX_COLOR = re.compile(r"^#[0-9A-Fa-f]{6}$")
+CUSTOM_COLOR_KEYS = ("custom_accent", "custom_bg", "custom_text")
 
 
 def normalize_appearance(value) -> str:
     """Transforme toute valeur lue dans settings.json en mode connu."""
     text = str(value or "").strip().lower().replace("_", "-").replace(" ", "-")
+    if text in ("custom", "personnalise", "personnalisé", "custom-gold", "sur-mesure"):
+        return "Custom"
     if text in ("dark", "sombre", "dark-gold", "sombre-or", "noir"):
         return "Dark"
     if text in ("night", "nuit", "bleu-nuit", "bleu-nuit-or", "blue-night", "night-blue"):
         return "Night"
     return "Light"
+
+
+def normalize_hex_color(value, default: str = "") -> str:
+    """Valide strictement une couleur ``#RRGGBB`` ; sinon retourne ``default``."""
+    text = str(value or "").strip()
+    return text if HEX_COLOR.fullmatch(text) else str(default or "")
+
+
+def get_custom_colors() -> dict:
+    """Retourne les trois couleurs du thème Custom (toujours valides)."""
+    data = load()
+    return {
+        key: normalize_hex_color(data.get(key), DEFAULTS[key])
+        for key in CUSTOM_COLOR_KEYS
+    }
+
+
+def set_custom_colors(accent, bg, text) -> dict:
+    """Persiste les couleurs Custom après validation stricte (#RRGGBB)."""
+    values = {
+        "custom_accent": normalize_hex_color(accent, DEFAULTS["custom_accent"]),
+        "custom_bg": normalize_hex_color(bg, DEFAULTS["custom_bg"]),
+        "custom_text": normalize_hex_color(text, DEFAULTS["custom_text"]),
+    }
+    data = load()
+    data.update(values)
+    save(data)
+    return values
+
+
+def normalize_font_scale(value) -> float:
+    """Ramène une valeur lue dans settings.json à 1.0, 1.15 ou 1.30."""
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return 1.0
+    if not 0.5 <= number <= 2.0:
+        return 1.0
+    return min(FONT_SCALES, key=lambda allowed: abs(allowed - number))
+
+
+def get_font_scale() -> float:
+    """Facteur de taille des polices persistant."""
+    return normalize_font_scale(load().get("font_scale", 1.0))
+
+
+def set_font_scale(value) -> float:
+    """Persiste le facteur et retourne la valeur normalisée."""
+    scale = normalize_font_scale(value)
+    data = load()
+    data["font_scale"] = scale
+    save(data)
+    return scale
+
+
+def get_kiosk_mode() -> bool:
+    """Mode kiosque (plein écran réversible) persistant."""
+    return bool(load().get("kiosk_mode", False))
+
+
+def set_kiosk_mode(enabled: bool) -> bool:
+    """Persiste le mode kiosque et retourne son nouvel état."""
+    value = bool(enabled)
+    data = load()
+    data["kiosk_mode"] = value
+    save(data)
+    return value
 
 
 def get_appearance() -> str:
