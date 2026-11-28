@@ -134,6 +134,53 @@ def _entry_day(entry: dict) -> date | None:
     return None
 
 
+def _entry_hour(entry: dict) -> int | None:
+    """Extrait l'heure réelle d'une entrée ; ``None`` si l'horodatage est illisible."""
+    raw = str(entry.get("timestamp", ""))
+    if len(raw) >= 13 and raw[10] in ("T", " ") and raw[11:13].isdigit():
+        hour = int(raw[11:13])
+        return hour if 0 <= hour <= 23 else None
+    try:
+        return datetime.fromisoformat(raw).hour
+    except (ValueError, TypeError):
+        return None
+
+
+def hourly_distribution() -> dict:
+    """Répartition réelle sur 24 heures (0-23) de tout l'historique.
+
+    Aucune heure n'est inventée : les buckets sans nettoyage restent à zéro et
+    sont comptés à part. ``total_freed`` est la somme des octets réellement
+    libérés par les entrées dont l'heure a pu être lue.
+    """
+    with _LOCK:
+        entries = load()
+
+    buckets = [
+        {"hour": hour, "freed_bytes": 0, "operations": 0}
+        for hour in range(24)
+    ]
+    total = operations = skipped = 0
+    for entry in entries:
+        hour = _entry_hour(entry)
+        if hour is None:
+            skipped += 1
+            continue
+        freed = max(0, int(entry["freed_bytes"]))
+        buckets[hour]["freed_bytes"] += freed
+        buckets[hour]["operations"] += 1
+        total += freed
+        operations += 1
+
+    return {
+        "by_hour": buckets,
+        "total_freed": total,
+        "operations": operations,
+        "active_hours": sum(1 for item in buckets if item["operations"]),
+        "unreadable_timestamps": skipped,
+    }
+
+
 def stats_30_days(days: int | None = None, category_resolver=None) -> dict:
     """Statistiques réelles sur les N derniers jours (30 par défaut).
 

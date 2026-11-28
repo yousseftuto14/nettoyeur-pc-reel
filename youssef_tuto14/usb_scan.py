@@ -127,12 +127,15 @@ def is_removable_mount(mount: str | Path) -> bool:
         return False
 
 
+def removable_mounts() -> list[str]:
+    """Points de montage amovibles réels, sans interroger l'espace disque."""
+    return [device for device in _logical_drives() if is_removable_mount(device)]
+
+
 def removable_drives() -> list[dict]:
     """Lecteurs amovibles réels, avec tailles réelles (psutil)."""
     drives: list[dict] = []
-    for device in _logical_drives():
-        if not is_removable_mount(device):
-            continue
+    for device in removable_mounts():
         try:
             usage = psutil.disk_usage(device)
         except OSError:

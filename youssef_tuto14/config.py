@@ -11,7 +11,7 @@ from pathlib import Path
 
 APP_NAME = "The Golden Clean"
 APP_TAGLINE = "The Golden Clean"
-VERSION = "5.4.0"
+VERSION = "5.5.0"
 AUTHOR = "Youssef"
 
 # Dépôt GitHub hébergeant les Releases de la version PC.
@@ -28,6 +28,7 @@ STATE_FILE = APP_DATA / "startup_state.json"
 WHITELIST_FILE = APP_DATA / "protected_apps.json"
 WIDGETS_FILE = APP_DATA / "widgets.json"
 SETTINGS_FILE = APP_DATA / "settings.json"
+SETTINGS_HISTORY_FILE = APP_DATA / "settings_history.json"
 CLEAN_HISTORY_FILE = APP_DATA / "clean_history.json"
 PROFILES_FILE = APP_DATA / "profiles.json"
 
@@ -47,6 +48,12 @@ PERF_PAINT_SCALE = 2.5       # allonge le debounce des canvas
 PERF_CHART_POINTS = 16       # points de courbes au lieu de 48
 PERF_GRADIENT_STEPS = 6      # dégradés allégés au lieu de 40
 STATS_DAYS = 30              # fenêtre des statistiques de nettoyage
+
+# 5.5.0 — limites strictes des nouvelles vues (aucune borne implicite)
+HEATMAP_MAX_FOLDERS = 40     # tuiles maximum de la carte thermique
+HEATMAP_MAX_DEPTH = 2        # profondeur maximum du calcul de tailles
+TREE_MAX_CHILDREN = 200      # entrées affichées par dossier de l'arborescence
+TREE_MAX_FILES = 5000        # fichiers maximum pour une taille à la demande
 
 
 

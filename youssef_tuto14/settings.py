@@ -6,7 +6,7 @@ import json
 import re
 from datetime import date
 
-from . import config
+from . import config, settings_history
 from .utils import log
 
 
@@ -324,14 +324,33 @@ def load() -> dict:
     return dict(DEFAULTS)
 
 
-def save(data: dict) -> None:
+def save(data: dict, source: str = "application") -> None:
+    """Persiste les réglages puis journalise les changements réels.
+
+    ``source`` identifie l'origine du changement dans l'historique dédié. Une
+    erreur d'historique ne doit jamais empêcher la sauvegarde des réglages.
+    """
+    previous = None
     try:
         config.ensure_app_dirs()
+        if config.SETTINGS_FILE.exists():
+            raw = json.loads(config.SETTINGS_FILE.read_text(encoding="utf-8"))
+            if isinstance(raw, dict):
+                previous = raw
         config.SETTINGS_FILE.write_text(
             json.dumps(data, indent=2, ensure_ascii=False), encoding="utf-8"
         )
     except Exception as exc:
         log(f"Écriture préférences : {exc}", "WARNING")
+        return
+    if previous is None:
+        return  # premier fichier : aucun état antérieur, donc aucun « changement »
+    try:
+        merged = dict(DEFAULTS)
+        merged.update(previous)
+        settings_history.record_snapshots(merged, data, source)
+    except Exception as exc:
+        log(f"Historique des réglages : {exc}", "WARNING")
 
 
 def should_auto_clean() -> bool:

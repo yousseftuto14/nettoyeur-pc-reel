@@ -186,6 +186,37 @@ TRANSLATIONS: dict[str, str] = {
     "GPU": "معالج الرسوميات",
     "CHEMIN (PREMIER FICHIER)": "المسار (الملف الأول)",
     "→ CORBEILLE (SÉLECTION)": "→ سلة المحذوفات (المحدد)",
+    # 5.5.0 — corbeille intégrée, carte thermique, historique, arborescence
+    "ARBORESCENCE": "شجرة المجلدات",
+    "Arborescence · navigation sûre": "شجرة المجلدات · تصفح آمن",
+    "CORBEILLE INTÉGRÉE": "سلة المحذوفات المدمجة",
+    "ACTUALISER LA CORBEILLE": "تحديث سلة المحذوفات",
+    "RESTAURER LA SÉLECTION": "استعادة المحدد",
+    "VIDER LA CORBEILLE": "تفريغ سلة المحذوفات",
+    "CARTE THERMIQUE DES DOSSIERS": "خريطة حرارية للمجلدات",
+    "ANALYSER LA CARTE": "تحليل الخريطة",
+    "HISTORIQUE DES RÉGLAGES": "سجل الإعدادات",
+    "RÉPARTITION HORAIRE (24 H)": "التوزيع بالساعة (24 ساعة)",
+    "RECHERCHE": "بحث",
+    "CLÉ": "مفتاح",
+    "ANCIENNE VALEUR": "القيمة القديمة",
+    "NOUVELLE VALEUR": "القيمة الجديدة",
+    "SOURCE": "المصدر",
+    "RACINES SÛRES": "جذور آمنة",
+    "REMONTER": "أعلى",
+    "CALCULER LA TAILLE": "حساب الحجم",
+    "Corbeille non lue.": "لم تقرأ سلة المحذوفات بعد.",
+    "Indique un dossier racine.": "حدد مجلداً أساسياً.",
+    "Aucune mesure en cours.": "لا يوجد قياس جارٍ.",
+    "Aucun changement enregistré pour le moment.": "لا توجد تغييرات مسجلة حتى الآن.",
+    "Aucun nettoyage enregistré : les 24 heures restent à zéro.":
+        "لا توجد عمليات تنظيف مسجلة : تبقى الساعات الـ24 عند الصفر.",
+    "Aucun dossier mesuré.\nChoisis une racine puis lance l'analyse.":
+        "لم يتم قياس أي مجلد.\nاختر جذراً ثم ابدأ التحليل.",
+    "Aucun nettoyage enregistré.\nLes 24 heures restent à zéro.":
+        "لا توجد عمليات تنظيف مسجلة.\nتبقى الساعات الـ24 عند الصفر.",
+    "Liste actualisée : vérifie son contenu puis clique à nouveau pour vider.":
+        "تم تحديث القائمة : تحقق من محتواها ثم انقر مجدداً للتفريغ.",
 }
 
 _LISTENERS: list = []

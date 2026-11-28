@@ -30,14 +30,14 @@ from . import (
     benchmark, cleaner, clean_history, clean_profiles, config, desktop_widgets,
     duplicates, file_filters, folder_compare, global_search, html_report, i18n,
     lan_sync, monitor, notifications, preferences_io, processes, protection,
-    session_timer, settings, startup, storage, theme, updater, usb_scan, utils,
-    version_history,
+    recycle_bin, session_timer, settings, settings_history, startup, storage,
+    theme, tree_browser, updater, usb_scan, utils, version_history,
 )
 from .config import COLORS
 from . import modernui
 from .modernui import (
-    FreedChart, FreedDonut, ModernList, NetworkCard, StatCard,
-    schedule_paint, shade, tint,
+    FolderTreemap, FreedChart, FreedDonut, HourlyBars, ModernList,
+    NetworkCard, StatCard, schedule_paint, shade, tint,
 )
 from .i18n import anchor as rtl_anchor, attach_tooltip, justify as rtl_justify, tr
 from .utils import log
@@ -92,6 +92,7 @@ NAV = [
     ("log", "09", "JOURNAL"),
     ("about", "10", "À PROPOS"),
     ("dev", "11", "CONSOLE DEV"),
+    ("tree", "12", "ARBORESCENCE"),
 ]
 
 # Rôles de couleur (et non valeurs figées) : la palette peut basculer en sombre.
@@ -614,6 +615,25 @@ class TheGoldenCleanApp(ctk.CTk):
         self.benchmark_runner: benchmark.BenchmarkRunner | None = None
         self.benchmark_running = False
         self.benchmark_include_var = ctk.BooleanVar(value=True)
+        # 5.5.0 — corbeille, carte thermique, historique des réglages, arborescence.
+        self.recycle_items: list[dict] = []
+        self.recycle_busy = False
+        self.selected_recycle_index: int | None = None
+        self.heat_root_var = ctk.StringVar(value=str(Path.home()))
+        self.heat_cancel: threading.Event | None = None
+        self.heat_busy = False
+        self.settings_history_filter_timer: str | None = None
+        self.settings_history_key_var = ctk.StringVar(value="TOUTES")
+        self.settings_history_source_var = ctk.StringVar(value="TOUTES")
+        self.settings_history_search_var = ctk.StringVar(value="")
+        self.settings_history_start_var = ctk.StringVar(value="")
+        self.settings_history_end_var = ctk.StringVar(value="")
+        self.tree_path: str | None = None
+        self.tree_selected_path: str | None = None
+        self.tree_cancel: threading.Event | None = None
+        self.tree_busy = False
+        self.tree_size_cache: dict[str, dict] = {}
+        self.tree_root_var = ctk.StringVar(value="")
 
         _refresh_font_constants()  # applique l'échelle avant la création des polices
         # Construction complète hors écran, puis une seule apparition.
@@ -717,6 +737,10 @@ class TheGoldenCleanApp(ctk.CTk):
             self.lan_server = None
         if self.benchmark_runner is not None:
             self.benchmark_runner.cancel()
+        if self.heat_cancel is not None:
+            self.heat_cancel.set()
+        if self.tree_cancel is not None:
+            self.tree_cancel.set()
         self._close_search_popup()
         self.widget_manager.save()
         self.destroy()
@@ -785,6 +809,8 @@ class TheGoldenCleanApp(ctk.CTk):
             and not self.duplicate_scanning
             and not self.benchmark_running
             and not self.usb_scanner.busy()
+            and not self.heat_busy
+            and not self.tree_busy
         ):
             self._pending_theme_rebuild = False
             self._rebuild_ui()
@@ -796,6 +822,7 @@ class TheGoldenCleanApp(ctk.CTk):
         if (
             self.cleaning_running or self.duplicate_scanning
             or self.benchmark_running or self.usb_scanner.busy()
+            or self.heat_busy or self.tree_busy
         ):
             # Garde identique à celle du sélecteur : jamais pendant une opération.
             self._pending_theme_rebuild = True
@@ -807,6 +834,16 @@ class TheGoldenCleanApp(ctk.CTk):
             except Exception:
                 pass
             self._log_filter_timer = None
+        if self.settings_history_filter_timer:
+            try:
+                self.after_cancel(self.settings_history_filter_timer)
+            except Exception:
+                pass
+            self.settings_history_filter_timer = None
+        if self.heat_cancel is not None:
+            self.heat_cancel.set()
+        if self.tree_cancel is not None:
+            self.tree_cancel.set()
         _refresh_font_constants()  # mêmes gardes, polices recalculées avant reconstruction
         # Ne détruire que la coquille : les Toplevel (widgets bureau) sont aussi
         # des enfants de la racine Tk et doivent être restaurés séparément.
@@ -1015,6 +1052,7 @@ class TheGoldenCleanApp(ctk.CTk):
             ("log", self._build_log),
             ("about", self._build_about),
             ("dev", self._build_dev),
+            ("tree", self._build_tree),
         ):
             view = ctk.CTkFrame(holder, fg_color="transparent")
             view.grid(row=0, column=0, sticky="nsew")
@@ -1037,6 +1075,7 @@ class TheGoldenCleanApp(ctk.CTk):
             "log": "Journal des opérations",
             "about": "Signature",
             "dev": "Console dev · suivi & publication",
+            "tree": "Arborescence · navigation sûre",
         }
         self.header_title.configure(text=tr(titles.get(key, key)))
         for name, button in self.nav_buttons.items():
@@ -1064,10 +1103,13 @@ class TheGoldenCleanApp(ctk.CTk):
         elif key == "tools":
             self._refresh_history()
             self._refresh_filtered_files()
+            self._refresh_settings_history_ui()
         elif key == "statistics":
             self._refresh_statistics()
         elif key == "dev":
             self._dev_on_show()
+        elif key == "tree":
+            self._tree_refresh_view()
 
     # ==================================================================
     # Recherche globale (lecture seule, navigation via show_view)
@@ -2972,7 +3014,7 @@ class TheGoldenCleanApp(ctk.CTk):
 
     def _toggle_auto_clean(self) -> None:
         self.preferences["auto_clean"] = bool(self.auto_clean_var.get())
-        settings.save(self.preferences)
+        settings.save(self.preferences, source="interface")
         log(f"Auto-nettoyage au démarrage : {'activé' if self.auto_clean_var.get() else 'désactivé'}")
 
     def _quick_full_clean(self) -> None:
@@ -4767,6 +4809,224 @@ class TheGoldenCleanApp(ctk.CTk):
         self.history_box.grid(row=1, column=0, sticky="ew", padx=20, pady=(0, 18))
         self._refresh_history()
 
+        # --------------------------------------------------------------
+        # 5.5.0 — Corbeille intégrée : lecture seule + restauration via le
+        # verbe Shell, vidage explicite. Jamais de suppression directe.
+        # --------------------------------------------------------------
+        bin_card = ctk.CTkFrame(
+            scroll, fg_color=COLORS["panel"], corner_radius=20,
+            border_width=1, border_color=COLORS["border"],
+        )
+        bin_card.pack(fill="x", padx=24, pady=12)
+        bin_card.grid_columnconfigure(0, weight=1)
+        ctk.CTkLabel(
+            bin_card, text=tr("CORBEILLE INTÉGRÉE"), font=FONT_H2,
+            text_color=COLORS["text"], anchor=rtl_anchor(), justify=rtl_justify(),
+        ).grid(row=0, column=0, sticky="w", padx=20, pady=(16, 4))
+        ctk.CTkLabel(
+            bin_card,
+            text=(
+                "Éléments réels de la Corbeille Windows (Shell.Application). "
+                "Aucune suppression directe : restauration par verbe Shell, "
+                "vidage par Clear-RecycleBin -Force après confirmation explicite."
+            ),
+            font=FONT_SMALL, text_color=COLORS["text_muted"],
+            anchor=rtl_anchor(), justify=rtl_justify(),
+        ).grid(row=1, column=0, sticky="w", padx=20, pady=(0, 10))
+        bin_actions = ctk.CTkFrame(bin_card, fg_color="transparent")
+        bin_actions.grid(row=2, column=0, sticky="ew", padx=20, pady=(0, 8))
+        self.recycle_refresh_button = ctk.CTkButton(
+            bin_actions, text=tr("ACTUALISER LA CORBEILLE"), font=FONT_SMALL, height=30,
+            fg_color=COLORS["accent"], hover_color=COLORS["accent_hover"],
+            text_color=COLORS["bg"], anchor=rtl_anchor(), command=self._refresh_recycle_ui,
+        )
+        self.recycle_refresh_button.pack(side="left", padx=(0, 8))
+        self.recycle_restore_button = ctk.CTkButton(
+            bin_actions, text=tr("RESTAURER LA SÉLECTION"), font=FONT_SMALL, height=30,
+            fg_color=tint(COLORS["green"], 0.18), border_width=1,
+            border_color=tint(COLORS["green"], 0.45), text_color=COLORS["green"],
+            anchor=rtl_anchor(), command=self._restore_recycle_selected,
+        )
+        self.recycle_restore_button.pack(side="left", padx=(0, 8))
+        self.recycle_empty_button = ctk.CTkButton(
+            bin_actions, text=tr("VIDER LA CORBEILLE"), font=FONT_SMALL, height=30,
+            fg_color=tint(COLORS["danger"], 0.18), border_width=1,
+            border_color=tint(COLORS["danger"], 0.45), text_color=COLORS["danger"],
+            anchor=rtl_anchor(), command=self._empty_recycle_bin,
+        )
+        self.recycle_empty_button.pack(side="left")
+        self.recycle_status = ctk.CTkLabel(
+            bin_card, text="Corbeille non lue.", font=FONT_SMALL,
+            text_color=COLORS["text_muted"], anchor=rtl_anchor(), justify=rtl_justify(),
+        )
+        self.recycle_status.grid(row=3, column=0, sticky="ew", padx=20, pady=(0, 8))
+        self.recycle_list = ModernList(
+            bin_card,
+            columns=[
+                {"key": "name", "label": "ÉLÉMENT", "width": 190, "font": FONT_SMALL},
+                {"key": "original", "label": "EMPLACEMENT D'ORIGINE", "font": FONT_SMALL},
+                {"key": "size", "label": "TAILLE", "width": 90, "font": FONT_SMALL},
+                {"key": "deleted", "label": "SUPPRIMÉ", "width": 120, "font": FONT_SMALL},
+            ],
+            row_height=30, height=190,
+            on_select=lambda row: setattr(self, "selected_recycle_index", row.get("_index")),
+        )
+        self.recycle_list.grid(row=4, column=0, sticky="ew", padx=10, pady=(0, 16))
+
+        # --------------------------------------------------------------
+        # 5.5.0 — carte thermique bornée, alimentée par des tailles réelles.
+        # Aucune action destructive depuis cette carte.
+        # --------------------------------------------------------------
+        heat_card = ctk.CTkFrame(
+            scroll, fg_color=COLORS["panel"], corner_radius=20,
+            border_width=1, border_color=COLORS["border"],
+        )
+        heat_card.pack(fill="x", padx=24, pady=12)
+        heat_card.grid_columnconfigure(0, weight=1)
+        ctk.CTkLabel(
+            heat_card, text=tr("CARTE THERMIQUE DES DOSSIERS"), font=FONT_H2,
+            text_color=COLORS["text"], anchor=rtl_anchor(), justify=rtl_justify(),
+        ).grid(row=0, column=0, sticky="w", padx=20, pady=(16, 4))
+        ctk.CTkLabel(
+            heat_card,
+            text=(
+                "Treemap en lecture seule, limitée à "
+                f"{config.HEATMAP_MAX_FOLDERS} dossiers et "
+                f"{config.HEATMAP_MAX_DEPTH} niveaux. Tailles réelles mesurées à la demande, "
+                "annulables. Survole une tuile pour voir le chemin complet."
+            ),
+            font=FONT_SMALL, text_color=COLORS["text_muted"],
+            anchor=rtl_anchor(), justify=rtl_justify(),
+        ).grid(row=1, column=0, sticky="w", padx=20, pady=(0, 10))
+        heat_toolbar = ctk.CTkFrame(heat_card, fg_color="transparent")
+        heat_toolbar.grid(row=2, column=0, sticky="ew", padx=20, pady=(0, 8))
+        ctk.CTkEntry(
+            heat_toolbar, textvariable=self.heat_root_var, height=30, font=FONT_SMALL,
+            placeholder_text="Racine à analyser", fg_color=COLORS["bg"],
+            border_color=COLORS["border"], text_color=COLORS["text"],
+        ).pack(side="left", fill="x", expand=True, padx=(0, 8))
+        self.heat_start_button = ctk.CTkButton(
+            heat_toolbar, text=tr("ANALYSER LA CARTE"), font=FONT_SMALL, height=30,
+            fg_color=COLORS["accent"], hover_color=COLORS["accent_hover"],
+            text_color=COLORS["bg"], anchor=rtl_anchor(), command=self._heat_analyze,
+        )
+        self.heat_start_button.pack(side="left", padx=(0, 8))
+        self.heat_stop_button = ctk.CTkButton(
+            heat_toolbar, text=tr("ARRÊTER"), font=FONT_SMALL, height=30,
+            fg_color=COLORS["panel_light"], border_width=1,
+            border_color=COLORS["border"], text_color=COLORS["text"],
+            state="disabled", command=self._heat_cancel,
+        )
+        self.heat_stop_button.pack(side="left")
+        self.heat_progress = ctk.CTkProgressBar(
+            heat_card, height=8, progress_color=COLORS["accent"], fg_color=COLORS["border"],
+        )
+        self.heat_progress.set(0)
+        self.heat_progress.grid(row=3, column=0, sticky="ew", padx=20, pady=(0, 6))
+        self.heat_status = ctk.CTkLabel(
+            heat_card, text="Aucune mesure en cours.", font=FONT_SMALL,
+            text_color=COLORS["text_muted"], anchor=rtl_anchor(), justify=rtl_justify(),
+        )
+        self.heat_status.grid(row=4, column=0, sticky="ew", padx=20, pady=(0, 8))
+        self.heatmap = FolderTreemap(heat_card, height=260)
+        self.heatmap.grid(row=5, column=0, sticky="ew", padx=12, pady=(0, 16))
+
+        # --------------------------------------------------------------
+        # 5.5.0 — historique filtrable des changements de réglages.
+        # --------------------------------------------------------------
+        sh_card = ctk.CTkFrame(
+            scroll, fg_color=COLORS["panel"], corner_radius=20,
+            border_width=1, border_color=COLORS["border"],
+        )
+        sh_card.pack(fill="x", padx=24, pady=(12, 24))
+        sh_card.grid_columnconfigure((0, 1, 2, 3), weight=1)
+        ctk.CTkLabel(
+            sh_card, text=tr("HISTORIQUE DES RÉGLAGES"), font=FONT_H2,
+            text_color=COLORS["text"], anchor=rtl_anchor(), justify=rtl_justify(),
+        ).grid(row=0, column=0, columnspan=4, sticky="w", padx=20, pady=(16, 4))
+        ctk.CTkLabel(
+            sh_card,
+            text=(
+                "Chaque ligne provient de settings_history.json : horodatage ISO, clé, "
+                "ancienne valeur, nouvelle valeur et source. Fichier local, jamais exporté "
+                "automatiquement."
+            ),
+            font=FONT_SMALL, text_color=COLORS["text_muted"],
+            anchor=rtl_anchor(), justify=rtl_justify(),
+        ).grid(row=1, column=0, columnspan=4, sticky="w", padx=20, pady=(0, 10))
+        for column, (label, variable, placeholder) in enumerate(
+            (
+                ("RECHERCHE", self.settings_history_search_var, "Texte, valeur…"),
+                ("DU (AAAA-MM-JJ)", self.settings_history_start_var, "2026-01-01"),
+                ("AU (AAAA-MM-JJ)", self.settings_history_end_var, "2026-12-31"),
+            )
+        ):
+            field = ctk.CTkEntry(
+                sh_card, textvariable=variable, height=30, font=FONT_SMALL,
+                placeholder_text=placeholder, fg_color=COLORS["bg"],
+                border_color=COLORS["border"], text_color=COLORS["text"],
+            )
+            field.grid(row=2, column=column, sticky="ew", padx=(20 if column == 0 else 8, 8))
+            field.bind("<KeyRelease>", self._on_settings_history_filter_change)
+            ctk.CTkLabel(
+                sh_card, text=label, font=FONT_SMALL,
+                text_color=COLORS["text_muted"], anchor="w",
+            ).grid(row=3, column=column, sticky="ew", padx=(20 if column == 0 else 8, 8))
+        self.settings_history_key_combo = ctk.CTkComboBox(
+            sh_card, variable=self.settings_history_key_var, values=["TOUTES"],
+            state="readonly", height=30, font=FONT_SMALL,
+            command=self._on_settings_history_filter_change,
+        )
+        self.settings_history_key_combo.grid(row=2, column=3, sticky="ew", padx=(8, 20))
+        self.settings_history_source_combo = ctk.CTkComboBox(
+            sh_card, variable=self.settings_history_source_var, values=["TOUTES"],
+            state="readonly", height=30, font=FONT_SMALL,
+            command=self._on_settings_history_filter_change,
+        )
+        self.settings_history_source_combo.grid(row=4, column=0, sticky="ew", padx=(20, 8))
+        sh_actions = ctk.CTkFrame(sh_card, fg_color="transparent")
+        sh_actions.grid(row=4, column=1, columnspan=3, sticky="ew", padx=8)
+        ctk.CTkButton(
+            sh_actions, text=tr("APPLIQUER LES FILTRES"), font=FONT_SMALL, height=30,
+            fg_color=COLORS["accent"], hover_color=COLORS["accent_hover"],
+            text_color=COLORS["bg"], command=self._refresh_settings_history_ui,
+        ).pack(side="left", padx=(0, 8))
+        ctk.CTkButton(
+            sh_actions, text=tr("RÉINITIALISER"), font=FONT_SMALL, height=30,
+            fg_color=COLORS["panel_light"], border_width=1,
+            border_color=COLORS["border"], text_color=COLORS["text"],
+            command=self._reset_settings_history_filters,
+        ).pack(side="left", padx=(0, 8))
+        for kind, label in (("txt", "EXPORTER TXT"), ("json", "EXPORTER JSON"), ("csv", "EXPORTER CSV")):
+            ctk.CTkButton(
+                sh_actions, text=tr(label), font=FONT_SMALL, height=30,
+                fg_color=COLORS["panel_light"], border_width=1,
+                border_color=COLORS["border"], text_color=COLORS["text"],
+                command=lambda item=kind: self._export_settings_history(item),
+            ).pack(side="left", padx=(0, 8))
+        self.settings_history_status = ctk.CTkLabel(
+            sh_card, text="", font=FONT_SMALL,
+            text_color=COLORS["text_muted"], anchor="w",
+        )
+        self.settings_history_status.grid(
+            row=5, column=0, columnspan=4, sticky="ew", padx=20, pady=(6, 2)
+        )
+        self.settings_history_list = ModernList(
+            sh_card,
+            columns=[
+                {"key": "timestamp", "label": "HORODATAGE", "width": 150, "font": FONT_SMALL},
+                {"key": "key", "label": "CLÉ", "width": 120, "font": FONT_SMALL},
+                {"key": "old", "label": "ANCIENNE VALEUR", "width": 150, "font": FONT_SMALL},
+                {"key": "new", "label": "NOUVELLE VALEUR", "width": 150, "font": FONT_SMALL},
+                {"key": "source", "label": "SOURCE", "font": FONT_SMALL},
+            ],
+            row_height=30, height=200,
+        )
+        self.settings_history_list.grid(
+            row=6, column=0, columnspan=4, sticky="ew", padx=10, pady=(0, 16)
+        )
+        self._refresh_settings_history_ui()
+
     def _refresh_history(self) -> None:
         """Recharge l'historique dans la zone en lecture seule."""
         if not hasattr(self, "history_box"):
@@ -4782,6 +5042,302 @@ class TheGoldenCleanApp(ctk.CTk):
             ) or "Aucune version enregistrée.",
         )
         self.history_box.configure(state="disabled")
+
+    # ==================================================================
+    # 5.5.0 — historique des réglages (consultation filtrable + exports)
+    # ==================================================================
+    def _on_settings_history_filter_change(self, *_args) -> None:
+        if self.settings_history_filter_timer:
+            try:
+                self.after_cancel(self.settings_history_filter_timer)
+            except Exception:
+                pass
+        self.settings_history_filter_timer = self.after(
+            self._search_debounce_ms(), self._refresh_settings_history_ui
+        )
+
+    def _reset_settings_history_filters(self) -> None:
+        self.settings_history_search_var.set("")
+        self.settings_history_start_var.set("")
+        self.settings_history_end_var.set("")
+        self.settings_history_key_var.set("TOUTES")
+        self.settings_history_source_var.set("TOUTES")
+        self._refresh_settings_history_ui()
+
+    def _settings_history_filtered(self) -> tuple[list[dict], list[dict]]:
+        entries = settings_history.load()
+        return entries, settings_history.filter_entries(
+            entries,
+            key="" if self.settings_history_key_var.get() == "TOUTES" else self.settings_history_key_var.get(),
+            source="" if self.settings_history_source_var.get() == "TOUTES" else self.settings_history_source_var.get(),
+            text=self.settings_history_search_var.get(),
+            start=self.settings_history_start_var.get(),
+            end=self.settings_history_end_var.get(),
+        )
+
+    def _refresh_settings_history_ui(self) -> None:
+        self.settings_history_filter_timer = None
+        listing = getattr(self, "settings_history_list", None)
+        if not self._alive(listing):
+            return
+        entries, filtered = self._settings_history_filtered()
+        values_keys = ["TOUTES"] + sorted({str(item["key"]) for item in entries})
+        values_sources = ["TOUTES"] + sorted({str(item["source"]) for item in entries})
+        for combo, variable, values in (
+            (self.settings_history_key_combo, self.settings_history_key_var, values_keys),
+            (self.settings_history_source_combo, self.settings_history_source_var, values_sources),
+        ):
+            if not self._alive(combo):
+                continue
+            combo.configure(values=values)
+            if variable.get() not in values:
+                variable.set("TOUTES")
+
+        def cell(value) -> str:
+            return json.dumps(value, ensure_ascii=False)[:110]
+
+        listing.set_rows(
+            [
+                {
+                    "timestamp": str(item["timestamp"]),
+                    "key": str(item["key"]),
+                    "old": cell(item["old_value"]),
+                    "new": cell(item["new_value"]),
+                    "source": str(item["source"]),
+                }
+                for item in filtered
+            ]
+        )
+        self.settings_history_status.configure(
+            text=(
+                f"{len(filtered)} entrée(s) affichée(s) sur {len(entries)} — "
+                f"fichier : {settings_history.HISTORY_FILE.name}"
+                + (
+                    "  ·  Aucun changement enregistré pour le moment."
+                    if not entries else ""
+                )
+            )
+        )
+
+    def _export_settings_history(self, kind: str) -> None:
+        _all, filtered = self._settings_history_filtered()
+        target = filedialog.asksaveasfilename(
+            parent=self,
+            title=f"Exporter l'historique des réglages ({kind.upper()})",
+            defaultextension=f".{kind}",
+            initialfile=f"the_golden_clean_reglages.{kind}",
+            filetypes=((f"Fichiers {kind.upper()}", f"*.{kind}"), ("Tous les fichiers", "*.*")),
+        )
+        if not target:
+            return
+        ok, message = settings_history.export(filtered, target, kind)
+        if ok:
+            messagebox.showinfo("Export", message, parent=self)
+        else:
+            messagebox.showerror("Export", message, parent=self)
+
+    # ==================================================================
+    # 5.5.0 — Corbeille intégrée (Shell.Application, jamais suppression directe)
+    # ==================================================================
+    def _set_recycle_busy(self, busy: bool) -> None:
+        self.recycle_busy = busy
+        state = "disabled" if busy else "normal"
+        for button in (
+            getattr(self, "recycle_refresh_button", None),
+            getattr(self, "recycle_restore_button", None),
+            getattr(self, "recycle_empty_button", None),
+        ):
+            if self._alive_button(button):
+                button.configure(state=state)
+
+    def _refresh_recycle_ui(self) -> None:
+        if self.recycle_busy:
+            return
+        if not self._alive(getattr(self, "recycle_status", None)):
+            return
+        self._set_recycle_busy(True)
+        self.recycle_status.configure(text="Lecture réelle de la Corbeille…")
+
+        def worker() -> None:
+            items, error = recycle_bin.list_items()
+            self.after(0, lambda: self._finish_recycle_list(items, error))
+
+        threading.Thread(target=worker, daemon=True, name="TGC-RecycleList").start()
+
+    def _finish_recycle_list(self, items: list[dict], error: str) -> None:
+        self._set_recycle_busy(False)
+        if not self._alive(getattr(self, "recycle_status", None)):
+            return
+        self.recycle_items = list(items)
+        self.selected_recycle_index = None
+        if error:
+            self.recycle_list.set_rows([])
+            self.recycle_status.configure(text=error)
+            return
+        summary = recycle_bin.summary(self.recycle_items)
+        rows = []
+        for item in self.recycle_items:
+            size = (
+                utils.format_size(item["size_bytes"])
+                if isinstance(item["size_bytes"], int)
+                else (item["size_text"] or "taille illisible")
+            )
+            rows.append(
+                {
+                    "name": item["name"],
+                    "original": recycle_bin.display_path(item),
+                    "size": size,
+                    "deleted": item["deleted"] or "—",
+                    "_index": item["index"],
+                }
+            )
+        self.recycle_list.set_rows(rows)
+        self.recycle_status.configure(
+            text=(
+                f"{summary['count']} élément(s)  ·  "
+                f"{utils.format_size(summary['bytes'])} de tailles connues"
+                + (
+                    f"  ·  {summary['unknown_sizes']} taille(s) illisible(s)"
+                    if summary["unknown_sizes"] else ""
+                )
+            )
+        )
+
+    def _restore_recycle_selected(self) -> None:
+        if self.recycle_busy:
+            return
+        index = self.selected_recycle_index
+        if index is None or not any(item["index"] == index for item in self.recycle_items):
+            messagebox.showinfo("Corbeille", "Sélectionne un élément dans la liste.", parent=self)
+            return
+        self._set_recycle_busy(True)
+        self.recycle_status.configure(text="Restauration en cours…")
+
+        def worker() -> None:
+            ok, message = recycle_bin.restore(index)
+            self.after(0, lambda: self._finish_recycle_action(ok, message))
+
+        threading.Thread(target=worker, daemon=True, name="TGC-RecycleRestore").start()
+
+    def _finish_recycle_action(self, ok: bool, message: str) -> None:
+        self._set_recycle_busy(False)
+        if not self._alive(getattr(self, "recycle_status", None)):
+            return
+        self.recycle_status.configure(text=message)
+        if ok:
+            messagebox.showinfo("Corbeille", message, parent=self)
+        else:
+            messagebox.showwarning("Corbeille", message, parent=self)
+        self.after(120, self._refresh_recycle_ui)
+
+    def _empty_recycle_bin(self) -> None:
+        if self.recycle_busy:
+            return
+        if not self.recycle_items:
+            self._refresh_recycle_ui()
+            self.recycle_status.configure(
+                text="Liste actualisée : vérifie son contenu puis clique à nouveau pour vider."
+            )
+            return
+        summary = recycle_bin.summary(self.recycle_items)
+        detail = (
+            f"{summary['count']} élément(s) réellement listé(s), "
+            f"{utils.format_size(summary['bytes'])} de tailles connues."
+        )
+        if not messagebox.askyesno(
+            "Vider la Corbeille",
+            f"{detail}\n\nCette action vide toute la Corbeille Windows "
+            "(Clear-RecycleBin -Force) et n'est pas réversible.\nContinuer ?",
+            parent=self,
+        ):
+            log("Corbeille : vidage annulé par l'utilisateur.")
+            return
+        self._set_recycle_busy(True)
+        self.recycle_status.configure(text="Vidage de la Corbeille en cours…")
+
+        def worker() -> None:
+            ok, message = recycle_bin.empty()
+            self.after(0, lambda: self._finish_recycle_action(ok, message))
+
+        threading.Thread(target=worker, daemon=True, name="TGC-RecycleEmpty").start()
+
+    # ==================================================================
+    # 5.5.0 — carte thermique bornée (lecture seule)
+    # ==================================================================
+    def _heat_set_busy(self, busy: bool) -> None:
+        self.heat_busy = busy
+        for button in (
+            getattr(self, "heat_start_button", None),
+            getattr(self, "heat_stop_button", None),
+        ):
+            if self._alive_button(button):
+                button.configure(state="disabled" if busy else "normal")
+        if busy and self._alive(getattr(self, "heat_stop_button", None)):
+            self.heat_stop_button.configure(state="normal")
+
+    def _heat_analyze(self) -> None:
+        if self.heat_busy:
+            return
+        root = str(self.heat_root_var.get() or "").strip()
+        if not root:
+            messagebox.showinfo("Carte thermique", "Indique un dossier racine.", parent=self)
+            return
+        cancel = threading.Event()
+        self.heat_cancel = cancel
+        self._heat_set_busy(True)
+        self.heat_progress.set(0)
+        self.heat_status.configure(text="Mesure des tailles réelles…")
+
+        def progress(done: int, _total: int, message: str) -> None:
+            self.after(0, lambda: self._heat_progress(done, message))
+
+        def worker() -> None:
+            try:
+                result = storage.collect_folder_tree(
+                    root, cancel_event=cancel, progress=progress
+                )
+            except Exception as exc:
+                result = {
+                    "root": root, "folders": [], "bytes": 0, "files": 0,
+                    "truncated": False, "cancelled": False, "error": str(exc),
+                }
+            self.after(0, lambda: self._heat_done(result))
+
+        threading.Thread(target=worker, daemon=True, name="TGC-Heatmap").start()
+
+    def _heat_progress(self, done: int, message: str) -> None:
+        if not self._alive(getattr(self, "heat_status", None)):
+            return
+        self.heat_status.configure(text=f"{done} fichier(s) mesuré(s)  ·  {message}")
+
+    def _heat_cancel(self) -> None:
+        if self.heat_cancel is not None:
+            self.heat_cancel.set()
+        if self._alive(getattr(self, "heat_status", None)):
+            self.heat_status.configure(text="Annulation demandée…")
+
+    def _heat_done(self, result: dict) -> None:
+        self._heat_set_busy(False)
+        if not self._alive(getattr(self, "heat_status", None)):
+            return
+        folders = result.get("folders") if isinstance(result.get("folders"), list) else []
+        total = result.get("bytes", 0) if isinstance(result.get("bytes"), int) else 0
+        files = result.get("files", 0) if isinstance(result.get("files"), int) else 0
+        self.heatmap.set_folders(
+            folders, total, bool(result.get("truncated")), str(result.get("root", ""))
+        )
+        status = (
+            f"{len(folders)} dossier(s)  ·  {utils.format_size(total)} mesurés  ·  "
+            f"{files} fichier(s)"
+        )
+        if result.get("truncated"):
+            status += "  ·  LIMITE ATTEINTE : total partiel, non estimé."
+        if result.get("cancelled"):
+            status += "  ·  Analyse annulée."
+        if result.get("error"):
+            status = f"Analyse impossible : {result['error']}"
+        self.heat_status.configure(text=status)
+        self.heat_progress.set(1 if not result.get("cancelled") else 0)
 
     # ==================================================================
     # Statistiques 30 jours (données réelles de clean_history.json)
@@ -4887,11 +5443,28 @@ class TheGoldenCleanApp(ctk.CTk):
             row=2, column=0, columnspan=2, sticky="ew", padx=18, pady=(0, 12)
         )
 
+        # 5.5.0 — répartition horaire réelle (24 buckets 0-23) depuis les
+        # horodatages de clean_history.json ; aucun chiffre n'est fabriqué.
+        hour_card = ctk.CTkFrame(
+            data, fg_color=COLORS["panel"], corner_radius=20,
+            border_width=1, border_color=COLORS["border"],
+        )
+        hour_card.grid(row=2, column=0, sticky="ew", pady=(12, 0))
+        ctk.CTkLabel(
+            hour_card, text="RÉPARTITION HORAIRE (24 H)", font=FONT_H3,
+            text_color=COLORS["text"],
+        ).pack(anchor="w", padx=18, pady=(14, 4))
+        self.stat_hourly = HourlyBars(
+            hour_card, height=150,
+            empty_text="Aucun nettoyage enregistré : les 24 heures restent à zéro.",
+        )
+        self.stat_hourly.pack(fill="x", padx=16, pady=(0, 14))
+
         day_card = ctk.CTkFrame(
             data, fg_color=COLORS["panel"], corner_radius=20,
             border_width=1, border_color=COLORS["border"],
         )
-        day_card.grid(row=2, column=0, sticky="ew", pady=(12, 0))
+        day_card.grid(row=3, column=0, sticky="ew", pady=(12, 0))
         ctk.CTkLabel(
             day_card, text="RÉPARTITION PAR JOUR", font=FONT_H3,
             text_color=COLORS["text"],
@@ -4911,7 +5484,7 @@ class TheGoldenCleanApp(ctk.CTk):
             data, fg_color=COLORS["panel"], corner_radius=20,
             border_width=1, border_color=COLORS["border"],
         )
-        cat_card.grid(row=3, column=0, sticky="ew", pady=(12, 0))
+        cat_card.grid(row=4, column=0, sticky="ew", pady=(12, 0))
         ctk.CTkLabel(
             cat_card, text="RÉPARTITION PAR CATÉGORIE", font=FONT_H3,
             text_color=COLORS["text"],
@@ -5005,6 +5578,9 @@ class TheGoldenCleanApp(ctk.CTk):
                 for item in stats["by_category"]
             ]
         )
+        hourly = clean_history.hourly_distribution()
+        if self._alive(getattr(self, "stat_hourly", None)):
+            self.stat_hourly.set_distribution(hourly)
         self._refresh_donut(resolver)
 
     def _refresh_donut(self, resolver) -> None:
@@ -5901,6 +6477,348 @@ class TheGoldenCleanApp(ctk.CTk):
             )
         box.configure(state="disabled")
 
+    # ==================================================================
+    # 5.5.0 — Arborescence interactive : navigation lazy, sûre, en lecture
+    # seule. Une seule action : envoyer à la Corbeille après résumé exact.
+    # ==================================================================
+    def _build_tree(self, parent: ctk.CTkFrame) -> None:
+        parent.grid_columnconfigure(0, weight=1)
+        parent.grid_rowconfigure(2, weight=1)
+
+        toolbar = ctk.CTkFrame(parent, fg_color="transparent")
+        toolbar.grid(row=0, column=0, sticky="ew", pady=(0, 6))
+        self.tree_root_var.set("")
+        self.tree_entry = ctk.CTkEntry(
+            toolbar, textvariable=self.tree_root_var, width=330, height=32,
+            font=FONT_SMALL, placeholder_text="Dossier à ouvrir (profil / USB)",
+            fg_color=COLORS["bg"], border_color=COLORS["border"],
+            text_color=COLORS["text"],
+        )
+        self.tree_entry.pack(side="left", padx=(0, 8))
+        self.tree_entry.bind("<Return>", lambda _event: self._tree_open_typed())
+        self.tree_action_buttons: list[ctk.CTkButton] = []
+        for label, command in (
+            ("RACINES SÛRES", self._tree_show_roots),
+            ("REMONTER", self._tree_up),
+            ("ACTUALISER", self._tree_refresh_view),
+            ("CALCULER LA TAILLE", self._tree_measure),
+            ("ARRÊTER", self._tree_cancel),
+        ):
+            button = ctk.CTkButton(
+                toolbar, text=tr(label), height=32, font=FONT_SMALL,
+                anchor=rtl_anchor(), fg_color=COLORS["panel_light"],
+                border_width=1, border_color=COLORS["border"],
+                text_color=COLORS["text"], command=command,
+            )
+            button.pack(side="left", padx=(0, 6))
+            self.tree_action_buttons.append(button)
+            if label == "ARRÊTER":
+                self.tree_stop_button = button
+        self.tree_recycle_button = ctk.CTkButton(
+            toolbar, text=tr("→ CORBEILLE (SÉLECTION)"), height=32, font=FONT_SMALL,
+            anchor=rtl_anchor(), fg_color=tint(COLORS["danger"], 0.18),
+            border_width=1, border_color=tint(COLORS["danger"], 0.45),
+            text_color=COLORS["danger"], command=self._tree_recycle,
+        )
+        self.tree_recycle_button.pack(side="right")
+        self.tree_action_buttons.append(self.tree_recycle_button)
+
+        self.tree_status = ctk.CTkLabel(
+            parent, text="", font=FONT_SMALL,
+            text_color=COLORS["text_muted"], anchor=rtl_anchor(), justify=rtl_justify(),
+        )
+        self.tree_status.grid(row=1, column=0, sticky="ew", pady=(0, 6))
+        self.tree_list = ModernList(
+            parent,
+            columns=[
+                {"key": "name", "label": "ÉLÉMENT", "font": FONT_SMALL},
+                {"key": "size", "label": "TAILLE (RÉELLE SI CALCULÉE)", "width": 170, "font": FONT_SMALL},
+                {"key": "modified", "label": "MODIFIÉ", "width": 120, "font": FONT_SMALL},
+            ],
+            row_height=30, height=380,
+            on_select=self._on_tree_select, on_double=self._on_tree_double,
+            on_key=self._tree_on_key,
+        )
+        self.tree_list.grid(row=2, column=0, sticky="nsew")
+        self.tree_detail = ctk.CTkTextbox(
+            parent, height=92, font=FONT_SMALL,
+            fg_color=COLORS["bg"], text_color=COLORS["text_muted"],
+        )
+        self.tree_detail.grid(row=3, column=0, sticky="ew", pady=(8, 0))
+        self.tree_detail.configure(state="disabled")
+        ctk.CTkLabel(
+            parent,
+            text=(
+                "Flèches : naviguer  ·  Droite / double-clic : ouvrir  ·  Gauche : remonter\n"
+                "Racines : profil utilisateur et lecteurs amovibles. System32, Windows, "
+                "Defender et toute whitelist sont refusés. Aucune suppression directe."
+            ),
+            font=FONT_SMALL, text_color=COLORS["text_muted"],
+            anchor=rtl_anchor(), justify=rtl_justify(),
+        ).grid(row=4, column=0, sticky="ew", pady=(4, 8))
+        self._tree_show_roots()
+
+    def _tree_set_busy(self, busy: bool) -> None:
+        self.tree_busy = busy
+        for button in getattr(self, "tree_action_buttons", []):
+            if self._alive_button(button):
+                button.configure(state="disabled" if busy else "normal")
+        if busy and self._alive(getattr(self, "tree_stop_button", None)):
+            self.tree_stop_button.configure(state="normal")
+
+    def _tree_status(self, text: str) -> None:
+        if self._alive(getattr(self, "tree_status", None)):
+            self.tree_status.configure(text=text)
+
+    @staticmethod
+    def _tree_row(item: dict) -> dict:
+        kind = str(item.get("kind", "file"))
+        size = item.get("size")
+        return {
+            "name": f"{'▸' if kind == 'dir' else '·'} {item.get('name', '—')}",
+            "size": utils.format_size(size) if isinstance(size, int) else "—",
+            "modified": str(item.get("modified", ""))[:16] or "—",
+            "_path": str(item.get("path", "")),
+            "_kind": kind,
+        }
+
+    def _tree_show_roots(self) -> None:
+        if self.tree_cancel is not None:
+            self.tree_cancel.set()
+        self._tree_set_busy(False)
+        self.tree_path = None
+        self.tree_selected_path = None
+        self.tree_root_var.set("")
+        roots = [self._tree_row(item) for item in tree_browser.safe_roots()]
+        self.tree_rows = roots
+        if self._alive(getattr(self, "tree_list", None)):
+            self.tree_list.set_rows(roots)
+            if roots:
+                self.tree_list.select_index(0)
+        self._tree_status(
+            f"{len(roots)} racine(s) sûre(s) — profil utilisateur et lecteurs amovibles. "
+            "Double-clic pour ouvrir, flèches pour naviguer."
+        )
+
+    def _tree_open_typed(self) -> None:
+        self._tree_open(str(self.tree_root_var.get() or "").strip())
+
+    def _tree_open(self, path: str) -> None:
+        allowed, reason = tree_browser.is_safe_target(path)
+        if not allowed:
+            self._tree_status(reason or "Chemin refusé.")
+            return
+        if not Path(path).is_dir():
+            self._tree_status("Cet élément est un fichier : il ne contient pas d'enfants.")
+            return
+        data = tree_browser.list_children(path)
+        if data["error"]:
+            self._tree_status(data["error"])
+            return
+        self.tree_path = str(path)
+        self.tree_root_var.set(self.tree_path)
+        rows = [self._tree_row(item) for item in data["rows"]]
+        self.tree_rows = rows
+        if self._alive(getattr(self, "tree_list", None)):
+            self.tree_list.set_rows(rows)
+            if rows:
+                self.tree_list.select_index(0)
+        suffix = "  ·  LIMITE D'AFFICHAGE ATTEINTE" if data["truncated"] else ""
+        self._tree_status(
+            f"{len(rows)} élément(s) dans {self.tree_path}."
+            + (" Dossier vide." if not rows else "")
+            + suffix
+        )
+
+    def _tree_up(self) -> None:
+        if not self.tree_path:
+            self._tree_show_roots()
+            return
+        parent = str(Path(self.tree_path).parent)
+        allowed, _reason = tree_browser.is_safe_target(parent)
+        if allowed and parent != self.tree_path:
+            self._tree_open(parent)
+        else:
+            self._tree_show_roots()
+
+    def _tree_refresh_view(self) -> None:
+        if self.tree_path:
+            allowed, _reason = tree_browser.is_safe_target(self.tree_path)
+            if allowed:
+                self._tree_open(self.tree_path)
+                return
+        self._tree_show_roots()
+
+    def _selected_tree_row(self) -> dict | None:
+        listing = getattr(self, "tree_list", None)
+        if not self._alive(listing) or listing.selected is None:
+            return None
+        rows = getattr(self, "tree_rows", [])
+        if not 0 <= listing.selected < len(rows):
+            return None
+        return rows[listing.selected]
+
+    def _on_tree_select(self, row: dict) -> None:
+        path = str(row.get("_path", ""))
+        self.tree_selected_path = path or None
+        box = getattr(self, "tree_detail", None)
+        if not self._alive(box):
+            return
+        kind = "dossier" if row.get("_kind") == "dir" else "fichier"
+        lines = [f"Chemin exact : {path}", f"Type : {kind}", f"Modifié : {row.get('modified', '—')}"]
+        if kind == "fichier":
+            size = row.get("size", "—")
+            lines.append(f"Taille réelle (stat) : {size}")
+        else:
+            cached = self.tree_size_cache.get(path)
+            if cached:
+                lines.append(
+                    f"Taille réelle mesurée : {utils.format_size(cached['bytes'])} "
+                    f"sur {cached['files']} fichier(s)"
+                    + (" (limite atteinte : total partiel)" if cached["truncated"] else "")
+                )
+            else:
+                lines.append("Taille non calculée — clique sur CALCULER LA TAILLE.")
+        box.configure(state="normal")
+        box.delete("1.0", "end")
+        box.insert("1.0", "\n".join(lines))
+        box.configure(state="disabled")
+
+    def _on_tree_double(self, row: dict) -> None:
+        path = str(row.get("_path", ""))
+        if not path:
+            return
+        if row.get("_kind") == "dir":
+            self._tree_open(path)
+        else:
+            utils.open_in_explorer(path)
+
+    def _tree_on_key(self, keysym: str) -> None:
+        listing = getattr(self, "tree_list", None)
+        if not self._alive(listing):
+            return
+        current = listing.selected if listing.selected is not None else -1
+        if keysym == "<Up>":
+            listing.select_index(max(0, current - 1))
+        elif keysym == "<Down>":
+            listing.select_index(min(len(self.tree_rows) - 1, current + 1))
+        elif keysym == "<Left>":
+            self._tree_up()
+        elif keysym in ("<Right>", "<Return>"):
+            row = self._selected_tree_row()
+            if row:
+                self._on_tree_double(row)
+
+    def _tree_measure(self) -> None:
+        if self.tree_busy:
+            return
+        row = self._selected_tree_row()
+        if not row:
+            messagebox.showinfo("Arborescence", "Sélectionne un élément dans la liste.", parent=self)
+            return
+        path = str(row.get("_path", ""))
+        if row.get("_kind") != "dir":
+            self._tree_status(f"Taille réelle du fichier : {row.get('size', '—')}")
+            return
+        if path in self.tree_size_cache:
+            self._tree_status("Taille déjà mesurée : détail affiché ci-dessous.")
+            self._on_tree_select(row)
+            return
+        cancel = threading.Event()
+        self.tree_cancel = cancel
+        self._tree_set_busy(True)
+        self._tree_status("Mesure réelle en cours…")
+
+        def progress(done: int, _total: int, message: str) -> None:
+            self.after(0, lambda: self._tree_status(f"{done} fichier(s)  ·  {message}"))
+
+        def worker() -> None:
+            result = tree_browser.folder_size(path, cancel_event=cancel, progress=progress)
+            self.after(0, lambda: self._tree_measure_done(path, result))
+
+        threading.Thread(target=worker, daemon=True, name="TGC-TreeSize").start()
+
+    def _tree_measure_done(self, path: str, result: dict) -> None:
+        self._tree_set_busy(False)
+        self.tree_size_cache[path] = result
+        row = next((item for item in getattr(self, "tree_rows", []) if item.get("_path") == path), None)
+        if row is not None:
+            self._on_tree_select(row)
+        note = " (limite atteinte, total partiel)" if result["truncated"] else ""
+        if result["cancelled"]:
+            note += " — annulé"
+        self._tree_status(
+            f"Taille réelle : {utils.format_size(result['bytes'])} sur "
+            f"{result['files']} fichier(s){note}"
+        )
+
+    def _tree_cancel(self) -> None:
+        if self.tree_cancel is not None:
+            self.tree_cancel.set()
+        self._tree_status("Annulation demandée…")
+
+    def _tree_recycle(self) -> None:
+        if self.tree_busy:
+            return
+        row = self._selected_tree_row()
+        if not row:
+            messagebox.showinfo("Arborescence", "Sélectionne un élément dans la liste.", parent=self)
+            return
+        path = str(row.get("_path", ""))
+
+        def ask(summary: dict) -> None:
+            self.after(0, lambda: self._tree_confirm_recycle(summary))
+
+        if row.get("_kind") == "dir":
+            self._tree_set_busy(True)
+            self._tree_status("Préparation du résumé exact…")
+
+            def worker() -> None:
+                ask(tree_browser.describe_target(path))
+
+            threading.Thread(target=worker, daemon=True, name="TGC-TreeSummary").start()
+        else:
+            ask(tree_browser.describe_target(path))
+
+    def _tree_confirm_recycle(self, summary: dict) -> None:
+        self._tree_set_busy(False)
+        if not summary.get("safe"):
+            messagebox.showwarning("Corbeille", summary.get("reason", "Cible refusée."), parent=self)
+            return
+        note = (
+            "\nATTENTION : limite de fichiers atteinte, la taille affichée est partielle."
+            if summary.get("truncated") else ""
+        )
+        message = (
+            f"Chemin exact : {summary['path']}\n"
+            f"Type : {summary['kind']}\n"
+            f"Fichiers comptés : {summary['files']}\n"
+            f"Taille réelle : {utils.format_size(summary['bytes'])}{note}\n\n"
+            "Envoi à la Corbeille Windows (réversible) — aucune suppression directe.\n"
+            "Continuer ?"
+        )
+        if not messagebox.askyesno("Envoyer à la Corbeille", message, parent=self):
+            log("Arborescence : envoi à la Corbeille annulé par l'utilisateur.")
+            return
+        path = str(summary["path"])
+        self._tree_set_busy(True)
+        self._tree_status("Envoi à la Corbeille…")
+
+        def worker() -> None:
+            ok, text = storage.send_to_recycle_bin(path)
+            self.after(0, lambda: self._tree_recycle_done(ok, text))
+
+        threading.Thread(target=worker, daemon=True, name="TGC-TreeRecycle").start()
+
+    def _tree_recycle_done(self, ok: bool, message: str) -> None:
+        self._tree_set_busy(False)
+        self._tree_status(message)
+        if ok:
+            messagebox.showinfo("Corbeille", message, parent=self)
+        else:
+            messagebox.showwarning("Corbeille", message, parent=self)
+        self.after(120, self._tree_refresh_view)
+
     def _build_about(self, parent: ctk.CTkFrame) -> None:
         parent.grid_columnconfigure(0, weight=1)
         scroll = ctk.CTkScrollableFrame(parent, fg_color="transparent")
@@ -6395,7 +7313,7 @@ class TheGoldenCleanApp(ctk.CTk):
         if not _dev_semver_ok(pc_new) or not _dev_semver_ok(android_new):
             messagebox.showerror(
                 "Versions",
-                "Utilise une version stable au format X.Y.Z (ex. 5.4.0).\n"
+                "Utilise une version stable au format X.Y.Z (ex. 5.5.0).\n"
                 "Aucun suffixe bêta / rc n'est accepté.",
                 parent=self,
             )
@@ -6727,7 +7645,7 @@ class TheGoldenCleanApp(ctk.CTk):
         ).pack(side="left")
         ctk.CTkEntry(
             version_row, textvariable=self.dev_pc_next_var, width=110, height=34,
-            font=FONT_SMALL, placeholder_text="5.4.0",
+            font=FONT_SMALL, placeholder_text="5.5.0",
         ).pack(side="left", padx=(6, 14))
         ctk.CTkLabel(
             version_row, text="ANDROID", font=FONT_SMALL, text_color=COLORS["text_muted"]

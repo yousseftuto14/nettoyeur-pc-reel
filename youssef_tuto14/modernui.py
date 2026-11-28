@@ -10,7 +10,9 @@ import tkinter as tk
 
 from . import clean_history, config, theme
 from .config import COLORS
-from .i18n import anchor as rtl_anchor, justify as rtl_justify, tr as rtl_tr
+from .i18n import (
+    anchor as rtl_anchor, attach_tooltip, justify as rtl_justify, tr as rtl_tr,
+)
 from .utils import format_size
 
 # Polices des canvas : recalculées via theme.scaled_font() à chaque bascule
@@ -96,7 +98,9 @@ def schedule_paint(widget, method, delay: int = 90) -> None:
 
     def run() -> None:
         _pending_paints.pop(key, None)
-        if PAINT_PAUSED:
+        # Une reconstruction de thème peut détruire le widget entre la
+        # planification et l'exécution : ne jamais dessiner sur un canvas mort.
+        if PAINT_PAUSED or not widget.winfo_exists():
             return
         try:
             method()
@@ -543,6 +547,7 @@ class ModernList(ctk.CTkFrame):
         height: int = 320,
         on_select=None,
         on_double=None,
+        on_key=None,
     ) -> None:
         super().__init__(master, fg_color=COLORS["panel"], corner_radius=12)
         self.columns = columns
@@ -553,6 +558,7 @@ class ModernList(ctk.CTkFrame):
         self.hovered: int | None = None
         self.on_select = on_select
         self.on_double = on_double
+        self.on_key = on_key
 
         self.canvas = tk.Canvas(
             self, height=height, bg=COLORS["panel"], highlightthickness=0, bd=0
@@ -570,6 +576,8 @@ class ModernList(ctk.CTkFrame):
         self.canvas.bind("<MouseWheel>", self._on_wheel)
         self.canvas.bind("<ButtonPress-1>", self._on_click)
         self.canvas.bind("<Double-Button-1>", self._on_double)
+        for keysym in ("<Up>", "<Down>", "<Left>", "<Right>", "<Return>"):
+            self.canvas.bind(keysym, self._on_key)
         self.canvas.bind("<Motion>", self._on_motion)
         self.canvas.bind("<Leave>", lambda _event: self._clear_hover())
 
@@ -579,6 +587,28 @@ class ModernList(ctk.CTkFrame):
         if self.selected is not None and self.selected >= len(rows):
             self.selected = None
         schedule_paint(self, self._paint, 45)
+
+    def select_index(self, index: int | None) -> None:
+        """Sélectionne une ligne par programme (navigation clavier)."""
+        self.selected = (
+            index if isinstance(index, int) and 0 <= index < len(self.rows) else None
+        )
+        if self.selected is not None:
+            self.canvas.yview_moveto(
+                max(0.0, (self.selected * self.row_height - 4) / max(1, len(self.rows) * self.row_height))
+            )
+        schedule_paint(self, self._paint, 30)
+        if self.selected is not None and self.on_select:
+            self.on_select(self.rows[self.selected])
+
+    def _on_key(self, event) -> None:
+        keysym = str(getattr(event, "keysym", ""))
+        if self.on_key is not None:
+            self.on_key(keysym)
+        elif keysym in ("<Up>", "<Down>"):
+            current = self.selected if self.selected is not None else -1
+            delta = -1 if keysym == "<Up>" else 1
+            self.select_index(max(0, min(len(self.rows) - 1, current + delta)))
 
     def _index_at(self, event) -> int | None:
         offset = 30 if self.show_header else 4
@@ -592,6 +622,7 @@ class ModernList(ctk.CTkFrame):
         self.canvas.yview_scroll(int(-1 * (event.delta / 120)), "units")
 
     def _on_click(self, event) -> None:
+        self.canvas.focus_set()
         index = self._index_at(event)
         self.selected = index
         schedule_paint(self, self._paint, 25)
@@ -817,3 +848,350 @@ class StatCard(ctk.CTkFrame):
         self.gauge.set_target(value, available)
         self.detail.configure(text=detail)
         self.chart.push(0.0 if value is None else value)
+
+
+# ---------------------------------------------------------------------------
+# 5.5.0 — visualisations en lecture seule, alimentées par des tailles réelles.
+# Aucune de ces classes n'expose d'action destructive.
+# ---------------------------------------------------------------------------
+_TILE_ROLES = ("accent", "green", "info", "purple", "orange", "pink", "danger", "warning")
+
+
+def treemap_layout(tiles: list[dict], x: float, y: float, width: float, height: float) -> list[dict]:
+    """Découpage alterné (slice-and-dice) borné par le nombre de tuiles."""
+    regions: list[dict] = []
+    total = sum(max(0, int(item["size"])) for item in tiles)
+    if total <= 0 or width <= 0 or height <= 0:
+        return regions
+
+    def split(items: list[dict], bx: float, by: float, bw: float, bh: float) -> None:
+        if not items:
+            return
+        if len(items) == 1:
+            regions.append({"tile": items[0], "x": bx, "y": by, "w": bw, "h": bh})
+            return
+        block_total = sum(max(0, int(item["size"])) for item in items)
+        if block_total <= 0:
+            return
+        horizontal = bw >= bh
+        extent = bw if horizontal else bh
+        half = block_total / 2
+        accumulated = 0
+        pivot = 0
+        for index, item in enumerate(items[:-1]):
+            accumulated += max(0, int(item["size"]))
+            pivot = index + 1
+            if accumulated >= half:
+                break
+        first_total = sum(max(0, int(item["size"])) for item in items[:pivot])
+        first_extent = extent * first_total / block_total
+        if horizontal:
+            split(items[:pivot], bx, by, first_extent, bh)
+            split(items[pivot:], bx + first_extent, by, bw - first_extent, bh)
+        else:
+            split(items[:pivot], bx, by, bw, first_extent)
+            split(items[pivot:], bx, by + first_extent, bw, bh - first_extent)
+
+    split(list(tiles), float(x), float(y), float(width), float(height))
+    return regions
+
+
+class FolderTreemap(ctk.CTkFrame):
+    """Treemap des dossiers les plus lourds, dessinée sur Canvas."""
+
+    def __init__(
+        self, master, height: int = 300, max_tiles: int | None = None,
+        empty_text: str | None = None,
+    ) -> None:
+        super().__init__(
+            master, fg_color=COLORS["panel"], corner_radius=12,
+            border_width=1, border_color=COLORS["border"],
+        )
+        self.max_tiles = max(1, int(max_tiles or config.HEATMAP_MAX_FOLDERS))
+        self.tiles: list[dict] = []
+        self.total_bytes = 0
+        self.truncated = False
+        self.root = ""
+        self._regions: list[dict] = []
+        self._hover: int | None = None
+        self.empty_text = empty_text or (
+            "Aucun dossier mesuré.\nChoisis une racine puis lance l'analyse."
+        )
+        self.status = ctk.CTkLabel(
+            self, text="", font=FONT_TINY, text_color=COLORS["text_muted"],
+            anchor="w", justify="left",
+        )
+        self.status.pack(fill="x", padx=12, pady=(8, 2))
+        self.empty_label = ctk.CTkLabel(
+            self, text=self.empty_text, font=FONT_UI,
+            text_color=COLORS["text_muted"], anchor="w", justify="left",
+        )
+        self.empty_label.pack(fill="x", padx=14, pady=24)
+        self.canvas = tk.Canvas(
+            self, height=height, bg=COLORS["panel"], highlightthickness=0, bd=0
+        )
+        self.canvas.pack(fill="both", expand=True, padx=8, pady=(0, 8))
+        self.canvas.pack_forget()
+        self.canvas.bind("<Configure>", lambda _event: schedule_paint(self, self._paint, 120))
+        self.canvas.bind("<Motion>", self._on_motion)
+        self.canvas.bind("<Leave>", self._on_leave)
+        attach_tooltip(self.canvas, "")
+
+    def set_folders(
+        self, folders: list[dict], total_bytes: int = 0,
+        truncated: bool = False, root: str = "",
+    ) -> None:
+        """Affiche des dossiers réels ; état vide explicite sinon."""
+        candidates: list[dict] = []
+        for item in folders if isinstance(folders, list) else []:
+            if not isinstance(item, dict):
+                continue
+            try:
+                size = max(0, int(item.get("size", 0)))
+            except (TypeError, ValueError):
+                continue
+            try:
+                files = max(0, int(item.get("files", 0) or 0))
+            except (TypeError, ValueError):
+                files = 0
+            candidates.append(
+                {
+                    "name": str(item.get("name", "—"))[:120],
+                    "path": str(item.get("path", ""))[:260],
+                    "size": size,
+                    "files": files,
+                    "children": item.get("children") if isinstance(item.get("children"), list) else [],
+                }
+            )
+        candidates.sort(key=lambda item: item["size"], reverse=True)
+        self.tiles = candidates[: self.max_tiles]
+        try:
+            self.total_bytes = max(0, int(total_bytes or 0))
+        except (TypeError, ValueError):
+            self.total_bytes = 0
+        self.truncated = bool(truncated)
+        self.root = str(root or "")[:260]
+        note = "  ·  LIMITE ATTEINTE (total partiel)" if self.truncated else ""
+        self.status.configure(
+            text=(
+                f"{len(self.tiles)} dossier(s) affiché(s)  ·  "
+                f"{format_size(self.total_bytes)} mesurés  ·  "
+                f"{self.root or 'racine inconnue'}{note}"
+            )
+        )
+        self._hover = None
+        if not self.tiles:
+            self.canvas.pack_forget()
+            self.empty_label.pack(fill="x", padx=14, pady=24)
+            return
+        self.empty_label.pack_forget()
+        self.canvas.pack(fill="both", expand=True, padx=8, pady=(0, 8))
+        schedule_paint(self, self._paint, 40)
+
+    def _on_motion(self, event) -> None:
+        index = None
+        for number, region in enumerate(self._regions):
+            if (
+                region["x"] <= event.x <= region["x"] + region["w"]
+                and region["y"] <= event.y <= region["y"] + region["h"]
+            ):
+                index = number
+                break
+        if index == self._hover:
+            return
+        self._hover = index
+        if index is None:
+            attach_tooltip(self.canvas, "")
+        else:
+            tile = self._regions[index]["tile"]
+            detail = (
+                f"{tile['name']}\n{tile['path']}\n"
+                f"{format_size(tile['size'])}  ·  {tile['files']} fichier(s)"
+            )
+            attach_tooltip(self.canvas, detail)
+        schedule_paint(self, self._paint, 60)
+
+    def _on_leave(self, _event=None) -> None:
+        if self._hover is not None:
+            self._hover = None
+            attach_tooltip(self.canvas, "")
+            schedule_paint(self, self._paint, 60)
+
+    def _paint(self) -> None:
+        if PAINT_PAUSED or not self.tiles:
+            return
+        canvas = self.canvas
+        canvas.delete("all")
+        width = max(60, canvas.winfo_width())
+        height = max(50, canvas.winfo_height())
+        self._regions = treemap_layout(self.tiles, 3, 3, width - 6, height - 6)
+        for index, region in enumerate(self._regions):
+            tile = region["tile"]
+            left, top = region["x"], region["y"]
+            right = left + region["w"]
+            bottom = top + region["h"]
+            role = _TILE_ROLES[index % len(_TILE_ROLES)]
+            color = COLORS.get(role, COLORS["accent"])
+            fill = color if HIGH_CONTRAST else tint(color, 0.42)
+            outline = COLORS["text"] if index == self._hover else COLORS["border"]
+            round_rect(
+                canvas, left, top, right, bottom,
+                radius=6, fill=fill, outline=outline,
+                width=2 if index == self._hover or HIGH_CONTRAST else 1,
+            )
+            if region["w"] > 64 and region["h"] > 26:
+                canvas.create_text(
+                    left + 7, top + 12, text=tile["name"], anchor="w",
+                    fill=COLORS["text"], font=FONT_TINY,
+                )
+            if region["w"] > 76 and region["h"] > 44:
+                canvas.create_text(
+                    left + 7, top + 28,
+                    text=f"{format_size(tile['size'])}  ·  {tile['files']} f.",
+                    anchor="w", fill=COLORS["text_muted"], font=FONT_TINY,
+                )
+
+
+class HourlyBars(ctk.CTkFrame):
+    """Barres 0h–23h alimentées par ``clean_history.hourly_distribution()``."""
+
+    def __init__(self, master, height: int = 170, empty_text: str | None = None) -> None:
+        super().__init__(
+            master, fg_color=COLORS["panel"], corner_radius=12,
+            border_width=1, border_color=COLORS["border"],
+        )
+        self.buckets: list[dict] = []
+        self.total_freed = 0
+        self.operations = 0
+        self._hover: int | None = None
+        self._slots: list[dict] = []
+        self.empty_text = empty_text or (
+            "Aucun nettoyage enregistré.\nLes 24 heures restent à zéro."
+        )
+        header = ctk.CTkFrame(self, fg_color="transparent")
+        header.pack(fill="x", padx=12, pady=(8, 2))
+        self.total_label = ctk.CTkLabel(
+            header, text="0 o  ·  0 opération", font=FONT_TINY,
+            text_color=COLORS["text_muted"], anchor="w",
+        )
+        self.total_label.pack(side="left")
+        self.empty_label = ctk.CTkLabel(
+            self, text=self.empty_text, font=FONT_UI,
+            text_color=COLORS["text_muted"], anchor="w", justify="left",
+        )
+        self.empty_label.pack(fill="x", padx=14, pady=22)
+        self.canvas = tk.Canvas(
+            self, height=height, bg=COLORS["panel"], highlightthickness=0, bd=0
+        )
+        self.canvas.pack(fill="x", padx=8, pady=(0, 8))
+        self.canvas.pack_forget()
+        self.canvas.bind("<Configure>", lambda _event: schedule_paint(self, self._paint, 120))
+        self.canvas.bind("<Motion>", self._on_motion)
+        self.canvas.bind("<Leave>", self._on_leave)
+        attach_tooltip(self.canvas, "")
+
+    def set_distribution(self, distribution: dict) -> None:
+        """Affiche 24 buckets réels ; état vide honnête s'il n'y a rien."""
+        raw = distribution.get("by_hour") if isinstance(distribution, dict) else None
+        buckets = [
+            {"hour": hour, "freed_bytes": 0, "operations": 0}
+            for hour in range(24)
+        ]
+        for item in raw if isinstance(raw, list) else []:
+            if not isinstance(item, dict):
+                continue
+            try:
+                hour = int(item.get("hour", -1))
+                freed = max(0, int(item.get("freed_bytes", 0) or 0))
+                operations = max(0, int(item.get("operations", 0) or 0))
+            except (TypeError, ValueError):
+                continue
+            if 0 <= hour <= 23:
+                buckets[hour] = {
+                    "hour": hour,
+                    "freed_bytes": freed,
+                    "operations": operations,
+                }
+        self.buckets = buckets
+        try:
+            self.total_freed = (
+                max(0, int(distribution.get("total_freed", 0) or 0))
+                if isinstance(distribution, dict) else 0
+            )
+        except (TypeError, ValueError):
+            self.total_freed = 0
+        self.operations = sum(item["operations"] for item in buckets)
+        self.total_label.configure(
+            text=(
+                f"{format_size(self.total_freed)}  ·  {self.operations} opération(s) "
+                f"·  {sum(1 for item in buckets if item['operations'])} heure(s) active(s)"
+            )
+        )
+        self._hover = None
+        if self.operations == 0:
+            self.canvas.pack_forget()
+            self.empty_label.pack(fill="x", padx=14, pady=22)
+            return
+        self.empty_label.pack_forget()
+        self.canvas.pack(fill="x", padx=8, pady=(0, 8))
+        schedule_paint(self, self._paint, 40)
+
+    def _on_motion(self, event) -> None:
+        index = None
+        for number, slot in enumerate(self._slots):
+            if slot["x"] <= event.x <= slot["x"] + slot["w"]:
+                index = number
+                break
+        if index == self._hover:
+            return
+        self._hover = index
+        if index is None:
+            attach_tooltip(self.canvas, "")
+        else:
+            item = self.buckets[index]
+            attach_tooltip(
+                self.canvas,
+                f"{item['hour']:02d}h – {(item['hour'] + 1) % 24:02d}h  ·  "
+                f"{item['operations']} opération(s)  ·  "
+                f"{format_size(item['freed_bytes'])} libérés",
+            )
+        schedule_paint(self, self._paint, 60)
+
+    def _on_leave(self, _event=None) -> None:
+        if self._hover is not None:
+            self._hover = None
+            attach_tooltip(self.canvas, "")
+            schedule_paint(self, self._paint, 60)
+
+    def _paint(self) -> None:
+        if PAINT_PAUSED or not self.buckets or self.operations == 0:
+            return
+        canvas = self.canvas
+        canvas.delete("all")
+        width = max(120, canvas.winfo_width())
+        height = max(60, canvas.winfo_height())
+        slot_width = (width - 12) / 24
+        plot_bottom = height - 20
+        maximum = max(1, max(item["freed_bytes"] for item in self.buckets))
+        self._slots = []
+        for index, item in enumerate(self.buckets):
+            left = 6 + index * slot_width
+            slot_width_safe = max(1.0, slot_width - 2)
+            bar_height = item["freed_bytes"] / maximum * (plot_bottom - 12)
+            top = plot_bottom - bar_height
+            color = COLORS["green"] if index == self._hover else COLORS["accent"]
+            canvas.create_rectangle(
+                left, top, left + slot_width_safe, plot_bottom,
+                fill=color, outline=COLORS["border"],
+                width=1 if HIGH_CONTRAST else 0,
+            )
+            self._slots.append({"x": left, "w": slot_width_safe})
+            if index % 4 == 0:
+                canvas.create_text(
+                    left + slot_width_safe / 2, height - 9, text=f"{index:02d}h",
+                    anchor="n", fill=COLORS["text_muted"], font=FONT_TINY,
+                )
+        canvas.create_text(
+            6, 6, text=format_size(maximum), anchor="nw",
+            fill=COLORS["text_muted"], font=FONT_TINY,
+        )

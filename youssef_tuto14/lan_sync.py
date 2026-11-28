@@ -222,7 +222,7 @@ def apply_payload(data) -> dict:
         backup_dir = _backup_current()
         merged = settings.load()
         merged.update(payload["settings"])
-        settings.save(merged)
+        settings.save(merged, source="sync LAN")
         clean_profiles.save_profiles(payload["profiles"])
         entries = [
             {

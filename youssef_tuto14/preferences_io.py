@@ -21,7 +21,7 @@ import threading
 from datetime import datetime
 from pathlib import Path
 
-from . import config, export_signature
+from . import config, export_signature, settings_history
 from .utils import log
 
 FORMAT_ID = "the-golden-clean-preferences"
@@ -279,6 +279,7 @@ def import_preferences(source: str | Path, allow_unsigned: bool = False) -> dict
     backup_dir = config.BACKUP_DIR / "preferences" / stamp
     backups: list[str] = []
     with _LOCK:
+        settings_before = settings_history.read_json_file(config.SETTINGS_FILE)
         for key in names:
             path, _expected = FILES[key]
             if path.exists():
@@ -292,6 +293,14 @@ def import_preferences(source: str | Path, allow_unsigned: bool = False) -> dict
                 log(f"Import préférences : lecture de {key} impossible ({exc})", "WARNING")
                 current = None
             _atomic_write(path, _merge(key, current, payload["files"][key]))
+        try:
+            settings_history.record_snapshots(
+                settings_before,
+                settings_history.read_json_file(config.SETTINGS_FILE),
+                "import préférences",
+            )
+        except Exception as exc:
+            log(f"Historique réglages (import) : {exc}", "WARNING")
     log(
         f"Préférences importées : {', '.join(names)} ; "
         f"sauvegarde dans {backup_dir}."

@@ -12,7 +12,7 @@ from pathlib import Path
 
 import psutil
 
-from . import utils
+from . import config, utils
 from .config import STORAGE_MIN_FILE_MB
 from .utils import log
 
@@ -198,6 +198,123 @@ class StorageScanner:
             self._snapshot.scanned_bytes = total_bytes
             self._snapshot.scanning = False
         log(f"Scan stockage terminé : {scanned} fichiers, {utils.format_size(total_bytes)}")
+
+
+def collect_folder_tree(
+    root: str | Path,
+    max_depth: int | None = None,
+    max_folders: int | None = None,
+    cancel_event: threading.Event | None = None,
+    progress=None,
+) -> dict:
+    """Arborescence bornée de tailles réelles, annulable (lecture seule).
+
+    Aucune taille n'est estimée : chaque octet provient de ``stat``. Les liens,
+    jonctions et chemins interdits sont ignorés. ``truncated=True`` signale que
+    une limite a été atteinte : le total affiché est alors partiel et doit être
+    présenté comme tel. ``progress(done, 0, message)`` est appelé par paliers.
+    """
+    depth_limit = max(0, int(max_depth if max_depth is not None else config.HEATMAP_MAX_DEPTH))
+    folder_limit = max(1, int(max_folders if max_folders is not None else config.HEATMAP_MAX_FOLDERS))
+    source = Path(root)
+    empty = {
+        "root": str(source), "folders": [], "bytes": 0, "files": 0,
+        "truncated": False, "cancelled": False,
+    }
+    try:
+        if source.is_symlink() or not source.is_dir() or not utils.is_path_safe(source):
+            return empty
+        source.resolve()
+    except OSError:
+        return empty
+
+    state = {"folders": 0, "files": 0, "truncated": False}
+
+    def cancelled() -> bool:
+        return cancel_event is not None and cancel_event.is_set()
+
+    def tick() -> None:
+        if progress and state["files"] % 100 == 0:
+            progress(state["files"], 0, "Mesure des tailles réelles")
+
+    def direct_files(folder: Path) -> tuple[int, int]:
+        total = count = 0
+        try:
+            with os.scandir(folder) as entries:
+                for entry in entries:
+                    if cancelled() or count >= config.TREE_MAX_FILES:
+                        state["truncated"] = True
+                        break
+                    try:
+                        if entry.is_symlink() or not entry.is_file(follow_symlinks=False):
+                            continue
+                        if not utils.is_path_safe(entry.path):
+                            continue
+                        total += entry.stat(follow_symlinks=False).st_size
+                        count += 1
+                        state["files"] += 1
+                        tick()
+                    except OSError:
+                        continue
+        except OSError:
+            return 0, 0
+        return total, count
+
+    def walk(folder: Path, depth: int) -> tuple[int, int, list[dict]]:
+        total, count = direct_files(folder)
+        children: list[dict] = []
+        if cancelled() or depth >= depth_limit:
+            return total, count, children
+        try:
+            with os.scandir(folder) as entries:
+                candidates = []
+                for entry in entries:
+                    if cancelled():
+                        break
+                    try:
+                        if entry.is_symlink() or not entry.is_dir(follow_symlinks=False):
+                            continue
+                        if not utils.is_path_safe(entry.path):
+                            continue
+                        candidates.append(Path(entry.path))
+                    except OSError:
+                        continue
+        except OSError:
+            return total, count, children
+        for candidate in sorted(candidates, key=lambda item: item.name.casefold()):
+            if cancelled():
+                break
+            if state["folders"] >= folder_limit:
+                state["truncated"] = True
+                break
+            state["folders"] += 1
+            sub_bytes, sub_files, grandchildren = walk(candidate, depth + 1)
+            total += sub_bytes
+            count += sub_files
+            children.append(
+                {
+                    "name": candidate.name[:120],
+                    "path": str(candidate),
+                    "size": max(0, int(sub_bytes)),
+                    "files": sub_files,
+                    "depth": depth + 1,
+                    "children": grandchildren,
+                }
+            )
+        children.sort(key=lambda item: item["size"], reverse=True)
+        return total, count, children
+
+    total, files, folders = walk(source, 0)
+    if progress:
+        progress(state["files"], 0, "Mesure terminée" if not cancelled() else "Annulé")
+    return {
+        "root": str(source),
+        "folders": folders,
+        "bytes": max(0, int(total)),
+        "files": files,
+        "truncated": bool(state["truncated"]),
+        "cancelled": cancelled(),
+    }
 
 
 def send_to_recycle_bin(path: str | Path) -> tuple[bool, str]:
