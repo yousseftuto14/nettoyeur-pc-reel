@@ -25,9 +25,10 @@ from types import SimpleNamespace
 import customtkinter as ctk
 
 from . import (
-    cleaner, clean_history, clean_profiles, config, desktop_widgets, duplicates,
-    file_filters, lan_sync, monitor, notifications, preferences_io, processes,
-    protection, settings, startup, storage, theme, updater, utils, version_history,
+    benchmark, cleaner, clean_history, clean_profiles, config, desktop_widgets,
+    duplicates, file_filters, global_search, html_report, lan_sync, monitor,
+    notifications, preferences_io, processes, protection, settings, startup,
+    storage, theme, updater, utils, version_history,
 )
 from .config import COLORS
 from . import modernui
@@ -549,6 +550,7 @@ class TheGoldenCleanApp(ctk.CTk):
         self._pending_theme_rebuild = False
         self.assistant_window: ctk.CTkToplevel | None = None
         self.guide_waiting_result = False
+        # 5.2.0 — recherche globale, rapport HTML, benchmark, exports signés.
         # 5.1.0 — thème personnalisé, texte agrandi, filtres, kiosque, LAN.
         self.font_scale = settings.get_font_scale()
         self.custom_colors = settings.get_custom_colors()
@@ -565,6 +567,15 @@ class TheGoldenCleanApp(ctk.CTk):
         self.lan_peer_host_var = ctk.StringVar(value=lan_sync.local_ip())
         self.lan_peer_port_var = ctk.StringVar(value=str(lan_sync.DEFAULT_PORT))
         self.lan_peer_token_var = ctk.StringVar(value="")
+        self.search_var = ctk.StringVar(value="")
+        self.search_var.trace_add("write", self._on_search_change)
+        self.search_timer: str | None = None
+        self.search_generation = 0
+        self.search_popup: ctk.CTkToplevel | None = None
+        self.benchmark_results: list[dict] = []
+        self.benchmark_runner: benchmark.BenchmarkRunner | None = None
+        self.benchmark_running = False
+        self.benchmark_include_var = ctk.BooleanVar(value=True)
 
         _refresh_font_constants()  # applique l'échelle avant la création des polices
         self._build_sidebar()
@@ -642,6 +653,9 @@ class TheGoldenCleanApp(ctk.CTk):
         if self.lan_server is not None:
             self.lan_server.stop()
             self.lan_server = None
+        if self.benchmark_runner is not None:
+            self.benchmark_runner.cancel()
+        self._close_search_popup()
         self.widget_manager.save()
         self.destroy()
 
@@ -661,10 +675,11 @@ class TheGoldenCleanApp(ctk.CTk):
                 self.custom_colors.get("custom_text", settings.DEFAULTS["custom_text"]),
             )
             self._refresh_custom_swatches()
-        if self.cleaning_running or self.duplicate_scanning:
+        if self.cleaning_running or self.duplicate_scanning or self.benchmark_running:
             messagebox.showinfo(
                 "Apparence",
-                "Nettoyage ou analyse en cours : change de thème une fois l'opération terminée.",
+                "Nettoyage, analyse ou benchmark en cours : "
+                "change de thème une fois l'opération terminée.",
             )
             self._refresh_appearance_buttons()
             return
@@ -692,7 +707,12 @@ class TheGoldenCleanApp(ctk.CTk):
 
     def _flush_pending_rebuild(self) -> None:
         """Applique un changement de thème différé à la fin d'une opération."""
-        if self._pending_theme_rebuild and not self.cleaning_running and not self.duplicate_scanning:
+        if (
+            self._pending_theme_rebuild
+            and not self.cleaning_running
+            and not self.duplicate_scanning
+            and not self.benchmark_running
+        ):
             self._pending_theme_rebuild = False
             self._rebuild_ui()
 
@@ -700,10 +720,11 @@ class TheGoldenCleanApp(ctk.CTk):
         """Reconstruit les vues avec la palette active, sans toucher aux canvas en cours."""
         if not self.winfo_exists():
             return
-        if self.cleaning_running or self.duplicate_scanning:
-            # Garde identique à celle du sélecteur : jamais pendant un nettoyage/scan.
+        if self.cleaning_running or self.duplicate_scanning or self.benchmark_running:
+            # Garde identique à celle du sélecteur : jamais pendant une opération.
             self._pending_theme_rebuild = True
             return
+        self._close_search_popup()
         if self._log_filter_timer:
             try:
                 self.after_cancel(self._log_filter_timer)
@@ -839,6 +860,27 @@ class TheGoldenCleanApp(ctk.CTk):
         )
         self.header_title.pack(side="left")
 
+        # Recherche globale : lecture seule, résultats cliquables (debounce 200 ms).
+        search_box = ctk.CTkFrame(
+            header, corner_radius=12, fg_color=COLORS["panel"],
+            border_width=1, border_color=COLORS["border"],
+        )
+        search_box.pack(side="right", padx=(0, 12))
+        self.search_entry = ctk.CTkEntry(
+            search_box, width=270, height=32, textvariable=self.search_var,
+            placeholder_text="RECHERCHE GLOBALE", font=FONT_SMALL,
+            fg_color=COLORS["bg"], border_color=COLORS["border"],
+            text_color=COLORS["text"], corner_radius=10,
+        )
+        self.search_entry.pack(side="left", padx=(10, 4), pady=6)
+        self.search_entry.bind("<Return>", lambda _event: self._open_search_results())
+        ctk.CTkButton(
+            search_box, text="↗", width=34, height=30, font=FONT_SMALL,
+            fg_color=COLORS["accent"], hover_color=COLORS["accent_hover"],
+            text_color=COLORS["bg"], corner_radius=9,
+            command=self._open_search_results,
+        ).pack(side="right", padx=(0, 6), pady=6)
+
         status = ctk.CTkFrame(
             header, corner_radius=14, fg_color=COLORS["panel"],
             border_width=1, border_color=COLORS["border"],
@@ -936,6 +978,136 @@ class TheGoldenCleanApp(ctk.CTk):
             self._refresh_statistics()
         elif key == "dev":
             self._dev_on_show()
+
+    # ==================================================================
+    # Recherche globale (lecture seule, navigation via show_view)
+    # ==================================================================
+    def _on_search_change(self, *_args) -> None:
+        """Debounce 200 ms : la recherche n'est lancée qu'après une pause."""
+        if self.search_timer:
+            try:
+                self.after_cancel(self.search_timer)
+            except Exception:
+                pass
+        self.search_timer = self.after(200, self._run_global_search)
+
+    def _run_global_search(self) -> None:
+        self.search_timer = None
+        query = self.search_var.get().strip()
+        self.search_generation += 1
+        generation = self.search_generation
+        if not query:
+            self._close_search_popup()
+            return
+
+        def worker() -> None:
+            try:
+                results = global_search.search(query)
+            except Exception as exc:
+                log(f"Recherche globale impossible : {exc}", "WARNING")
+                results = []
+            self.after(
+                0,
+                lambda: self._show_search_results(results, generation, query),
+            )
+
+        threading.Thread(target=worker, daemon=True, name="TGC-Search").start()
+
+    def _open_search_results(self) -> None:
+        """Ouvre (ou rafraîchit) la liste des résultats sans modification des sources."""
+        query = self.search_var.get().strip()
+        if not query:
+            messagebox.showinfo(
+                "Recherche globale",
+                "Saisis un terme pour chercher dans le journal, l'historique, "
+                "les profils, les tâches, les applications protégées et les réglages.",
+                parent=self,
+            )
+            return
+        if self._alive(self.search_popup):
+            self.search_popup.lift()
+            return
+        self._run_global_search()
+
+    def _show_search_results(self, results: list[dict], generation: int, query: str) -> None:
+        if generation != self.search_generation or not self.winfo_exists():
+            return
+        popup = self.search_popup
+        if not self._alive(popup):
+            popup = ctk.CTkToplevel(self)
+            popup.title("Recherche globale — résultats")
+            popup.transient(self)
+            popup.geometry("820x400")
+            popup.protocol("WM_DELETE_WINDOW", self._close_search_popup)
+            self.search_popup = popup
+            popup.grid_columnconfigure(0, weight=1)
+            popup.grid_rowconfigure(2, weight=1)
+            self.search_status_label = ctk.CTkLabel(
+                popup, text="", font=FONT_SMALL,
+                text_color=COLORS["text_muted"], anchor="w",
+            )
+            self.search_status_label.grid(row=0, column=0, sticky="ew", padx=16, pady=(12, 4))
+            self.search_result_list = ModernList(
+                popup,
+                columns=[
+                    {"key": "source", "label": "SOURCE", "width": 150, "font": FONT_SMALL},
+                    {"key": "title", "label": "ÉLÉMENT", "width": 190, "font": FONT_SMALL},
+                    {"key": "snippet", "label": "EXTRAIT (DONNÉES RÉELLES)", "font": FONT_SMALL},
+                ],
+                row_height=30, height=280,
+                on_select=self._on_search_select,
+                on_double=self._on_search_select,
+            )
+            self.search_result_list.grid(row=2, column=0, sticky="nsew", padx=8, pady=(0, 10))
+            try:
+                popup.geometry(
+                    f"820x400+{max(0, self.winfo_rootx() + 260)}+"
+                    f"{max(0, self.winfo_rooty() + 110)}"
+                )
+            except Exception:
+                pass
+        rows = [
+            {
+                "source": item.get("source", ""),
+                "title": item.get("title", ""),
+                "snippet": item.get("snippet", ""),
+                "target_view": item.get("target_view", ""),
+            }
+            for item in results
+        ]
+        self.search_result_list.set_rows(rows)
+        self.search_status_label.configure(
+            text=(
+                f"{len(rows)} résultat(s) pour « {query[:60]} » — "
+                "clique sur une ligne pour ouvrir l'onglet correspondant "
+                "(200 résultats maximum)."
+            )
+        )
+        self.search_popup.deiconify()
+        self.search_popup.lift()
+
+    def _on_search_select(self, row: dict) -> None:
+        target = str(row.get("target_view", ""))
+        self._close_search_popup()
+        if target in self.views:
+            self.show_view(target)
+        else:
+            log(f"Recherche globale : vue cible inconnue ({target!r}).", "WARNING")
+
+    def _close_search_popup(self) -> None:
+        if self.search_timer:
+            try:
+                self.after_cancel(self.search_timer)
+            except Exception:
+                pass
+            self.search_timer = None
+        popup = getattr(self, "search_popup", None)
+        if self._alive(popup):
+            try:
+                popup.destroy()
+            except Exception:
+                pass
+        self.search_popup = None
 
     # ==================================================================
     # Monitoring
@@ -1515,8 +1687,8 @@ class TheGoldenCleanApp(ctk.CTk):
             names = ", ".join(result["files"]) or "aucun fichier"
             messagebox.showinfo(
                 "Export préférences",
-                f"Export terminé : {names}.\n\n{target}\n\n"
-                "Journal, backups, historique et secrets exclus.",
+                f"Export terminé et signé (HMAC local) : {names}.\n\n{target}\n\n"
+                "Journal, backups, historique et clé de signature exclus.",
                 parent=self,
             )
         except Exception as exc:
@@ -1540,6 +1712,23 @@ class TheGoldenCleanApp(ctk.CTk):
             messagebox.showerror("Import", f"Fichier invalide :\n{exc}", parent=self)
             return
         files = ", ".join(summary["files"])
+        signature = summary.get("signature", {})
+        signed_ok = bool(signature.get("valid"))
+        if not signed_ok:
+            reason = str(signature.get("reason", "signature absente"))
+            log(f"Import préférences : signature non vérifiée ({reason}).", "WARNING")
+            if not messagebox.askyesno(
+                "Signature NON VÉRIFIÉE",
+                f"{reason}\n\n"
+                "Ce fichier n'est pas un export signé reconnu par ce PC : il a pu "
+                "être modifié ou provient d'une version ancienne. La clé de "
+                "signature n'est jamais affichée ni exportée.\n\n"
+                "N'importer que si tu fais confiance à ce fichier.\n\n"
+                "Importer quand même ?",
+                parent=self,
+            ):
+                log("Import préférences refusé : signature non confirmée.")
+                return
         if not messagebox.askyesno(
             "Importer les préférences",
             f"Fichier : {source}\n\nFichiers concernés : {files}\n\n"
@@ -1551,7 +1740,9 @@ class TheGoldenCleanApp(ctk.CTk):
             log("Import préférences annulé par l'utilisateur.")
             return
         try:
-            result = preferences_io.import_preferences(source)
+            result = preferences_io.import_preferences(
+                source, allow_unsigned=not signed_ok
+            )
         except Exception as exc:
             log(f"Import préférences échoué : {exc}", "WARNING")
             messagebox.showerror("Import", f"Import impossible :\n{exc}", parent=self)
@@ -1575,6 +1766,171 @@ class TheGoldenCleanApp(ctk.CTk):
             "Redémarre l'application pour recharger tous les widgets bureau.",
             parent=self,
         )
+
+    # ==================================================================
+    # 5.2.0 — rapport HTML local et benchmark intégré
+    # ==================================================================
+    def _export_html_report(self) -> None:
+        """Génère un rapport HTML autonome, sans appel réseau ni envoi de données."""
+        target = filedialog.asksaveasfilename(
+            parent=self,
+            title="Générer un rapport HTML local",
+            defaultextension=".html",
+            initialfile=f"the_golden_clean_rapport_{VERSION}.html",
+            filetypes=(("Fichiers HTML", "*.html"), ("Tous les fichiers", "*.*")),
+        )
+        if not target:
+            return
+        try:
+            include = bool(getattr(self, "benchmark_include_var", None) and self.benchmark_include_var.get())
+            results = list(self.benchmark_results) if include and self.benchmark_results else None
+            info = html_report.write_report(
+                target, snapshot=self.monitor_service.snapshot(), benchmark_results=results
+            )
+        except Exception as exc:
+            log(f"Rapport HTML impossible : {exc}", "WARNING")
+            messagebox.showerror("Rapport HTML", f"Génération impossible :\n{exc}", parent=self)
+            return
+        messagebox.showinfo(
+            "Rapport HTML local",
+            f"Rapport généré :\n{info['target']}\n\n"
+            "Données réelles de ce PC, CSS intégré, aucun script, aucun appel réseau.\n"
+            "Aucune donnée n'a été envoyée.",
+            parent=self,
+        )
+
+    @staticmethod
+    def _benchmark_rows(results: list[dict]) -> list[dict]:
+        """Convertit des mesures réelles en lignes affichables (aucun score inventé)."""
+        rows: list[dict] = []
+        for item in results:
+            test = str(item.get("test", ""))
+            if test in ("write", "read"):
+                rows.append(
+                    {
+                        "test": "Écriture" if test == "write" else "Lecture",
+                        "param": f"{item.get('size_mb', '')} Mo",
+                        "duree": f"{item.get('seconds', '')} s",
+                        "debit": f"{item.get('mb_per_second', '')} Mo/s",
+                        "detail": f"{item.get('bytes', '')} octets",
+                    }
+                )
+            elif test == "cpu":
+                rows.append(
+                    {
+                        "test": "CPU",
+                        "param": f"{item.get('iterations', '')} itérations",
+                        "duree": f"{item.get('seconds', '')} s",
+                        "debit": f"{item.get('iterations_per_second', '')} it/s",
+                        "detail": f"checksum {item.get('checksum', '')}",
+                    }
+                )
+            elif test == "memory":
+                rows.append(
+                    {
+                        "test": "Mémoire",
+                        "param": f"{item.get('used_percent', '')} % utilisés",
+                        "duree": "—",
+                        "debit": "—",
+                        "detail": (
+                            f"total {item.get('total_bytes', '')} · "
+                            f"disponible {item.get('available_bytes', '')} · "
+                            f"swap {item.get('swap_total_bytes', '')} octets"
+                        ),
+                    }
+                )
+            else:
+                rows.append(
+                    {
+                        "test": "Erreur", "param": str(item.get("size_mb", "")),
+                        "duree": "—", "debit": "—", "detail": item.get("detail", ""),
+                    }
+                )
+        return rows
+
+    def _start_benchmark(self) -> None:
+        """Lance le micro-benchmark dans un thread ; l'UI reste réactive."""
+        if self.benchmark_running:
+            messagebox.showinfo("Occupé", "Benchmark déjà en cours.", parent=self)
+            return
+        if self.cleaning_running or self.duplicate_scanning:
+            messagebox.showinfo(
+                "Occupé", "Nettoyage ou analyse en cours : benchmark différé.", parent=self
+            )
+            return
+        self.benchmark_results = []
+        if self._alive(getattr(self, "benchmark_list", None)):
+            self.benchmark_list.set_rows([])
+        runner = benchmark.BenchmarkRunner()
+        self.benchmark_runner = runner
+        self.benchmark_running = True
+        if self._alive(getattr(self, "benchmark_start_button", None)):
+            self.benchmark_start_button.configure(state="disabled")
+        if self._alive(getattr(self, "benchmark_cancel_button", None)):
+            self.benchmark_cancel_button.configure(state="normal")
+        self._benchmark_progress(0, "Préparation du fichier temporaire…")
+        log("Benchmark : démarrage (16 / 64 / 256 Mo, boucle CPU, mémoire).")
+
+        def worker() -> None:
+            try:
+                results = runner.run(
+                    progress=lambda pct, message: self.after(
+                        0, lambda p=pct, m=message: self._benchmark_progress(p, m)
+                    )
+                )
+                cancelled = runner.cancelled
+                self.after(0, lambda: self._benchmark_done(results, cancelled))
+            except Exception as exc:
+                log(f"Benchmark interrompu : {exc}", "WARNING")
+                self.after(0, lambda: self._benchmark_fail(str(exc)))
+
+        threading.Thread(target=worker, daemon=True, name="TGC-Benchmark").start()
+
+    def _cancel_benchmark(self) -> None:
+        if self.benchmark_runner is not None:
+            self.benchmark_runner.cancel()
+            self._benchmark_progress(
+                getattr(self, "benchmark_last_pct", 0), "Annulation demandée…"
+            )
+
+    def _benchmark_progress(self, pct: int, message: str) -> None:
+        value = max(0, min(100, int(pct)))
+        self.benchmark_last_pct = value
+        bar = getattr(self, "benchmark_progress", None)
+        if self._alive(bar):
+            bar.set(value / 100.0)
+        label = getattr(self, "benchmark_status", None)
+        if self._alive(label):
+            label.configure(text=f"{value} % — {str(message)[:160]}")
+        button = getattr(self, "benchmark_cancel_button", None)
+        if value >= 100 and self._alive(button):
+            button.configure(state="disabled")
+
+    def _benchmark_done(self, results: list[dict], cancelled: bool) -> None:
+        self.benchmark_running = False
+        self.benchmark_runner = None
+        self.benchmark_results = list(results)
+        if self._alive(getattr(self, "benchmark_start_button", None)):
+            self.benchmark_start_button.configure(state="normal")
+        if self._alive(getattr(self, "benchmark_cancel_button", None)):
+            self.benchmark_cancel_button.configure(state="disabled")
+        if self._alive(getattr(self, "benchmark_list", None)):
+            self.benchmark_list.set_rows(self._benchmark_rows(self.benchmark_results))
+        self._benchmark_progress(
+            100,
+            "Annulé — fichier temporaire supprimé." if cancelled
+            else "Terminé — fichier temporaire supprimé.",
+        )
+
+    def _benchmark_fail(self, detail: str) -> None:
+        self.benchmark_running = False
+        self.benchmark_runner = None
+        if self._alive(getattr(self, "benchmark_start_button", None)):
+            self.benchmark_start_button.configure(state="normal")
+        if self._alive(getattr(self, "benchmark_cancel_button", None)):
+            self.benchmark_cancel_button.configure(state="disabled")
+        self._benchmark_progress(100, f"Échec : {detail[:120]}")
+        messagebox.showerror("Benchmark", f"Mesure impossible :\n{detail}", parent=self)
 
     def _poll(self) -> None:
         """Lit le snapshot du thread de monitoring (jamais de calcul lourd ici)."""
@@ -3212,7 +3568,8 @@ class TheGoldenCleanApp(ctk.CTk):
             text=(
                 "Doublons : analyse des dossiers publics, suppression via la Corbeille seulement.\n"
                 "Whitelist et quarantaine : applications protégées et suppression réversible.\n"
-                "Journal : export TXT, JSON ou CSV de toutes les actions."
+                "Journal : export TXT, JSON ou CSV de toutes les actions.\n"
+                "Rapport HTML local et benchmark non destructif ci-dessous."
             ),
             font=FONT_BODY, text_color=COLORS["text_muted"],
             justify="left", anchor="w",
@@ -3243,6 +3600,13 @@ class TheGoldenCleanApp(ctk.CTk):
                 border_color=COLORS["border"], text_color=COLORS["text"],
                 command=command,
             ).pack(side="left", padx=(0, 8))
+        ctk.CTkButton(
+            actions, text="GÉNÉRER RAPPORT HTML LOCAL", font=FONT_SMALL,
+            height=34, corner_radius=12,
+            fg_color=tint(COLORS["green"], 0.18), border_width=1,
+            border_color=tint(COLORS["green"], 0.45), text_color=COLORS["green"],
+            command=self._export_html_report,
+        ).pack(side="left", padx=(0, 8))
 
         dup_card = ctk.CTkFrame(
             scroll, fg_color=COLORS["panel"], corner_radius=20,
@@ -3398,6 +3762,77 @@ class TheGoldenCleanApp(ctk.CTk):
             )
             listing.grid(row=2, column=0, sticky="ew", padx=6, pady=(2, 10))
             setattr(self, attribute, listing)
+
+        # --------------------------------------------------------------
+        # Benchmark local : fichier temporaire supprimé à la fin, annulable.
+        # Aucun score comparatif : seulement des mesures réelles (durées,
+        # débits, itérations CPU, mémoire psutil).
+        # --------------------------------------------------------------
+        bench_card = ctk.CTkFrame(
+            scroll, fg_color=COLORS["panel"], corner_radius=20,
+            border_width=1, border_color=COLORS["border"],
+        )
+        bench_card.pack(fill="x", padx=24, pady=12)
+        bench_card.grid_columnconfigure(0, weight=1)
+        ctk.CTkLabel(
+            bench_card, text="BENCHMARK LOCAL — NON DESTRUCTIF", font=FONT_H2,
+            text_color=COLORS["text"],
+        ).grid(row=0, column=0, sticky="w", padx=20, pady=(16, 4))
+        ctk.CTkLabel(
+            bench_card,
+            text=(
+                "Écriture/lecture séquentielles d'un fichier temporaire dans "
+                "%APPDATA%\\The Golden Clean\\benchmark (16 / 64 / 256 Mo), boucle CPU "
+                "entière chronométrée et mémoire via psutil. Le fichier est supprimé à la "
+                "fin, même en cas d'annulation. Aucun fichier utilisateur ou système touché, "
+                "aucun score comparatif inventé. Rendu compatible performance / faible encre."
+            ),
+            font=FONT_SMALL, text_color=COLORS["text_muted"],
+            justify="left", anchor="w",
+        ).grid(row=1, column=0, sticky="w", padx=20, pady=(0, 10))
+        bench_actions = ctk.CTkFrame(bench_card, fg_color="transparent")
+        bench_actions.grid(row=2, column=0, sticky="ew", padx=20, pady=(0, 8))
+        self.benchmark_start_button = ctk.CTkButton(
+            bench_actions, text="DÉMARRER LE BENCHMARK", font=FONT_SMALL, height=32,
+            fg_color=COLORS["accent"], hover_color=COLORS["accent_hover"],
+            text_color=COLORS["bg"], command=self._start_benchmark,
+        )
+        self.benchmark_start_button.pack(side="left", padx=(0, 8))
+        self.benchmark_cancel_button = ctk.CTkButton(
+            bench_actions, text="ANNULER", font=FONT_SMALL, height=32,
+            fg_color=COLORS["danger"], hover_color=COLORS["danger_hover"],
+            text_color=COLORS["bg"], state="disabled", command=self._cancel_benchmark,
+        )
+        self.benchmark_cancel_button.pack(side="left", padx=(0, 12))
+        ctk.CTkCheckBox(
+            bench_actions, text="INCLURE DANS LE RAPPORT HTML",
+            variable=self.benchmark_include_var, font=FONT_SMALL,
+            checkbox_width=14, checkbox_height=14, fg_color=COLORS["accent"],
+            hover_color=tint(COLORS["accent"], 0.7), text_color=COLORS["text"],
+        ).pack(side="left")
+        self.benchmark_progress = ctk.CTkProgressBar(
+            bench_card, height=10, progress_color=COLORS["accent"],
+            fg_color=COLORS["border"],
+        )
+        self.benchmark_progress.set(0)
+        self.benchmark_progress.grid(row=3, column=0, sticky="ew", padx=20, pady=(4, 6))
+        self.benchmark_status = ctk.CTkLabel(
+            bench_card, text="Prêt.", font=FONT_SMALL,
+            text_color=COLORS["text_muted"], anchor="w",
+        )
+        self.benchmark_status.grid(row=4, column=0, sticky="ew", padx=20, pady=(0, 8))
+        self.benchmark_list = ModernList(
+            bench_card,
+            columns=[
+                {"key": "test", "label": "TEST", "width": 90, "font": FONT_SMALL},
+                {"key": "param", "label": "PARAMÈTRE", "width": 160, "font": FONT_SMALL},
+                {"key": "duree", "label": "DURÉE", "width": 90, "font": FONT_SMALL},
+                {"key": "debit", "label": "DÉBIT", "width": 120, "font": FONT_SMALL},
+                {"key": "detail", "label": "DÉTAIL (MESURES RÉELLES)", "font": FONT_SMALL},
+            ],
+            row_height=28, height=150,
+        )
+        self.benchmark_list.grid(row=5, column=0, sticky="ew", padx=10, pady=(0, 14))
 
         # --------------------------------------------------------------
         # Synchronisation locale LAN — aucun envoi automatique.
@@ -4317,10 +4752,18 @@ class TheGoldenCleanApp(ctk.CTk):
         ).pack(side="left")
         ctk.CTkLabel(
             card,
-            text="Export : préférences, profils, applications protégées et widgets. "
-                 "Journal, backups et secrets exclus. Import avec sauvegarde et confirmation.",
+            text="Export : préférences, profils, applications protégées et widgets, "
+                 "signés HMAC avec clé locale non exportée. Journal, backups et secrets "
+                 "exclus. Import non signé soumis à confirmation explicite.",
             font=FONT_SMALL, text_color=COLORS["text_muted"],
             justify="left", anchor="w",
+        ).pack(pady=(0, 8))
+        ctk.CTkButton(
+            card, text="GÉNÉRER UN RAPPORT HTML LOCAL", height=34, width=280,
+            font=FONT_SMALL, corner_radius=10,
+            fg_color=tint(COLORS["green"], 0.18), border_width=1,
+            border_color=tint(COLORS["green"], 0.45), text_color=COLORS["green"],
+            command=self._export_html_report,
         ).pack(pady=(0, 12))
 
         ctk.CTkLabel(
@@ -4509,7 +4952,7 @@ class TheGoldenCleanApp(ctk.CTk):
         if not _dev_semver_ok(pc_new) or not _dev_semver_ok(android_new):
             messagebox.showerror(
                 "Versions",
-                "Utilise une version stable au format X.Y.Z (ex. 5.1.0).\n"
+                "Utilise une version stable au format X.Y.Z (ex. 5.2.0).\n"
                 "Aucun suffixe bêta / rc n'est accepté.",
                 parent=self,
             )
@@ -4841,7 +5284,7 @@ class TheGoldenCleanApp(ctk.CTk):
         ).pack(side="left")
         ctk.CTkEntry(
             version_row, textvariable=self.dev_pc_next_var, width=110, height=34,
-            font=FONT_SMALL, placeholder_text="5.1.0",
+            font=FONT_SMALL, placeholder_text="5.2.0",
         ).pack(side="left", padx=(6, 14))
         ctk.CTkLabel(
             version_row, text="ANDROID", font=FONT_SMALL, text_color=COLORS["text_muted"]

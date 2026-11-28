@@ -7,6 +7,10 @@ l'historique de nettoyage et tout secret éventuel ne sont jamais exportés.
 L'import valide strictement la structure, sauvegarde les fichiers actuels dans
 %APPDATA%\\The Golden Clean\\backups, puis écrit de façon atomique en fusionnant
 les clés inconnues au lieu de les supprimer.
+
+Les exports récents sont enveloppés avec une signature HMAC-SHA256 dont la clé
+reste locale (voir export_signature.py). Un export ancien ou falsifié n'est
+importé qu'après confirmation explicite de l'utilisateur.
 """
 
 from __future__ import annotations
@@ -17,7 +21,7 @@ import threading
 from datetime import datetime
 from pathlib import Path
 
-from . import config
+from . import config, export_signature
 from .utils import log
 
 FORMAT_ID = "the-golden-clean-preferences"
@@ -37,6 +41,10 @@ FILES: dict[str, tuple[Path, type]] = {
 }
 
 _LOCK = threading.Lock()
+
+
+class UnsignedExportError(ValueError):
+    """Export non signé ou signature invalide : confirmation explicite requise."""
 
 
 def _atomic_write(path: Path, data) -> None:
@@ -141,7 +149,12 @@ def validate_payload(data) -> list[str]:
 
 
 def describe_export(source: str | Path) -> dict:
-    """Lit et valide un export sans rien écrire ; retourne son résumé."""
+    """Lit et valide un export sans rien écrire ; retourne son résumé.
+
+    Le résumé contient l'état de la signature HMAC locale : ``valid`` pour un
+    export signé intact, sinon ``reason`` explique pourquoi une confirmation
+    supplémentaire sera demandée avant import.
+    """
     path = Path(source)
     if not path.is_file():
         raise ValueError("Fichier introuvable.")
@@ -151,8 +164,16 @@ def describe_export(source: str | Path) -> dict:
         data = json.loads(path.read_text(encoding="utf-8", errors="replace"))
     except (OSError, json.JSONDecodeError) as exc:
         raise ValueError(f"Fichier JSON illisible : {exc}") from exc
-    names = validate_payload(data)
-    return {"files": names, "bytes": path.stat().st_size, "source": str(path)}
+    payload, signature = export_signature.inspect(data)
+    if payload is None:
+        raise ValueError(f"Export illisible : {signature['reason']}.")
+    names = validate_payload(payload)
+    return {
+        "files": names,
+        "bytes": path.stat().st_size,
+        "source": str(path),
+        "signature": signature,
+    }
 
 
 def export_preferences(target: str | Path) -> dict:
@@ -174,10 +195,11 @@ def export_preferences(target: str | Path) -> dict:
             continue
         if isinstance(value, _expected):
             payload["files"][key] = value
-    _atomic_write(destination, payload)
+    # La clé HMAC reste locale : seul le payload est enveloppé et exporté.
+    _atomic_write(destination, export_signature.sign_payload(payload))
     names = sorted(payload["files"])
-    log(f"Préférences exportées : {', '.join(names) or 'aucun fichier'}.")
-    return {"ok": True, "target": str(destination), "files": names}
+    log(f"Préférences exportées et signées : {', '.join(names) or 'aucun fichier'}.")
+    return {"ok": True, "target": str(destination), "files": names, "signed": True}
 
 
 def _merge(key: str, current, incoming):
@@ -226,16 +248,33 @@ def _merge(key: str, current, incoming):
     return list(incoming)
 
 
-def import_preferences(source: str | Path) -> dict:
+def import_preferences(source: str | Path, allow_unsigned: bool = False) -> dict:
     """Importe un export validé après sauvegarde des fichiers courants.
 
     La confirmation explicite est demandée par l'interface avant cet appel.
+    Un export dont la signature est absente ou invalide est refusé, sauf si
+    ``allow_unsigned=True`` (confirmation « importer quand même » de l'UI).
     Retourne ``{"ok": True, "files": [...], "backup_dir": ..., "backups": [...]}``.
-    Lève ``ValueError`` si la validation échoue.
+    Lève ``ValueError`` si la validation échoue, ``UnsignedExportError`` si la
+    signature doit encore être confirmée.
     """
     summary = describe_export(source)
+    signature = summary["signature"]
+    if not signature["valid"] and not allow_unsigned:
+        raise UnsignedExportError(
+            f"Signature non vérifiée : {signature['reason']}. "
+            "Import refusé sauf confirmation explicite « importer quand même »."
+        )
+    if not signature["valid"]:
+        log(
+            f"Import préférences NON SIGNÉ/VÉRIFIÉ accepté après confirmation "
+            f"({signature['reason']}).", "WARNING"
+        )
     data = json.loads(Path(source).read_text(encoding="utf-8", errors="replace"))
-    names = validate_payload(data)
+    payload, _state = export_signature.inspect(data)
+    if payload is None:
+        raise ValueError("Charge utile d'import illisible.")
+    names = validate_payload(payload)
     stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
     backup_dir = config.BACKUP_DIR / "preferences" / stamp
     backups: list[str] = []
@@ -252,7 +291,7 @@ def import_preferences(source: str | Path) -> dict:
             except Exception as exc:
                 log(f"Import préférences : lecture de {key} impossible ({exc})", "WARNING")
                 current = None
-            _atomic_write(path, _merge(key, current, data["files"][key]))
+            _atomic_write(path, _merge(key, current, payload["files"][key]))
     log(
         f"Préférences importées : {', '.join(names)} ; "
         f"sauvegarde dans {backup_dir}."
@@ -263,4 +302,5 @@ def import_preferences(source: str | Path) -> dict:
         "backup_dir": str(backup_dir),
         "backups": backups,
         "bytes": summary["bytes"],
+        "signature_valid": bool(signature["valid"]),
     }
