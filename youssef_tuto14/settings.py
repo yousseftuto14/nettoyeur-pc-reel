@@ -13,7 +13,28 @@ DEFAULTS = {
     "auto_clean": False,
     "last_auto_clean": "",
     "show_widgets_on_start": True,
+    "appearance": "Light",  # "Light" (Or / Clair) ou "Dark" (Or / Sombre)
 }
+
+
+def normalize_appearance(value) -> str:
+    """Transforme toute valeur lue dans settings.json en 'Light' ou 'Dark'."""
+    text = str(value or "").strip().lower()
+    return "Dark" if text in ("dark", "sombre", "dark-gold", "sombre-or") else "Light"
+
+
+def get_appearance() -> str:
+    """Retourne l'apparence persistée (toujours 'Light' ou 'Dark')."""
+    return normalize_appearance(load().get("appearance"))
+
+
+def set_appearance(mode: str) -> str:
+    """Persiste l'apparence et retourne la valeur normalisée."""
+    value = normalize_appearance(mode)
+    data = load()
+    data["appearance"] = value
+    save(data)
+    return value
 
 
 def load() -> dict:

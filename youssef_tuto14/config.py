@@ -11,7 +11,7 @@ from pathlib import Path
 
 APP_NAME = "The Golden Clean"
 APP_TAGLINE = "The Golden Clean"
-VERSION = "4.7.0"
+VERSION = "4.8.0"
 AUTHOR = "Youssef"
 
 # Dépôt GitHub hébergeant les Releases de la version PC.
@@ -28,6 +28,7 @@ STATE_FILE = APP_DATA / "startup_state.json"
 WHITELIST_FILE = APP_DATA / "protected_apps.json"
 WIDGETS_FILE = APP_DATA / "widgets.json"
 SETTINGS_FILE = APP_DATA / "settings.json"
+CLEAN_HISTORY_FILE = APP_DATA / "clean_history.json"
 
 # Monitoring temps réel
 HISTORY_LENGTH = 48          # points par courbe (moins = plus fluide)
@@ -68,6 +69,28 @@ COLORS = {
     "border": "#E3D3A8",
     "text": "#3A2E10",
     "text_muted": "#8C7A55",
+}
+
+# Palette "Or / Sombre" : charbon chaud, champagne et sauge lumineuse.
+# Mêmes clés que COLORS : theme.apply_theme() remplace le contenu de COLORS
+# par ce dictionnaire (les modules qui importent COLORS partagent l'objet).
+DARK_COLORS = {
+    "accent": "#E7B75A",          # or champagne (contraste sur fond sombre)
+    "accent_hover": "#C99A3F",
+    "green": "#7FC4A7",           # vert sauge clair
+    "purple": "#D9B45C",          # doré
+    "pink": "#E6A87E",            # cuivre doux
+    "orange": "#E8B35C",
+    "danger": "#E4837C",
+    "danger_hover": "#C66760",
+    "warning": "#E8B35C",
+    "info": "#D2B478",
+    "bg": "#17130C",              # charbon chaud
+    "panel": "#221C12",
+    "panel_light": "#2C2418",
+    "border": "#4B3D22",
+    "text": "#F6EBCF",
+    "text_muted": "#B9A77F",
 }
 
 # ---------------------------------------------------------------------------

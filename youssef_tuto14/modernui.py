@@ -8,7 +8,9 @@ from collections import deque
 import customtkinter as ctk
 import tkinter as tk
 
+from . import clean_history
 from .config import COLORS
+from .utils import format_size
 
 FONT_MONO = ("Cascadia Mono", 10)
 FONT_MONO_BIG = ("Cascadia Mono", 21, "bold")
@@ -238,6 +240,102 @@ class MiniChart(ctk.CTkFrame):
         canvas.create_oval(
             last_x - 2.5, last_y - 2.5, last_x + 2.5, last_y + 2.5,
             fill=self.color, outline="",
+        )
+
+
+class FreedChart(ctk.CTkFrame):
+    """Cumul réel de l'espace libéré, alimenté par clean_history."""
+
+    def __init__(self, master, height: int = 116, max_points: int = 60) -> None:
+        super().__init__(
+            master, fg_color=COLORS["panel"], corner_radius=12,
+            border_width=1, border_color=COLORS["border"],
+        )
+        self.max_points = max_points
+        self.points: list[dict] = []
+        self.grid_columnconfigure(0, weight=1)
+
+        header = ctk.CTkFrame(self, fg_color="transparent")
+        header.grid(row=0, column=0, sticky="ew", padx=12, pady=(8, 4))
+        header.grid_columnconfigure(0, weight=1)
+        ctk.CTkLabel(
+            header, text="ESPACE LIBÉRÉ  /  CUMUL RÉEL", font=FONT_TINY,
+            text_color=COLORS["text_muted"], anchor="w",
+        ).grid(row=0, column=0, sticky="w")
+        self.total_label = ctk.CTkLabel(
+            header, text="0 o", font=FONT_UI_BOLD, text_color=COLORS["accent"]
+        )
+        self.total_label.grid(row=0, column=1, sticky="e")
+
+        self.empty_label = ctk.CTkLabel(
+            self,
+            text=(
+                "Aucun nettoyage enregistré pour le moment.\n"
+                "Le graphique se remplira après une opération réelle."
+            ),
+            font=FONT_TINY, text_color=COLORS["text_muted"],
+            justify="left", anchor="w", wraplength=300,
+        )
+        self.empty_label.grid(row=1, column=0, sticky="w", padx=14, pady=(4, 12))
+
+        self.canvas = tk.Canvas(
+            self, height=height, bg=COLORS["panel"], highlightthickness=0, bd=0
+        )
+        self.canvas.grid(row=1, column=0, sticky="ew", padx=8, pady=(0, 8))
+        self.canvas.grid_remove()
+        self.canvas.bind("<Configure>", lambda _event: schedule_paint(self, self._paint, 120))
+
+    def refresh(self) -> None:
+        """Relit l'historique (jamais de valeurs fabriquées) et redessine."""
+        self.points = clean_history.cumulative_points()[-self.max_points:]
+        total = self.points[-1]["cumulative"] if self.points else 0
+        self.total_label.configure(text=f"{format_size(total)} cumulés")
+        if not self.points:
+            self.canvas.grid_remove()
+            self.empty_label.grid()
+        else:
+            self.empty_label.grid_remove()
+            self.canvas.grid()
+            schedule_paint(self, self._paint, 40)
+
+    def _paint(self) -> None:
+        if PAINT_PAUSED or not self.points:
+            return
+        canvas = self.canvas
+        canvas.delete("all")
+        width = max(80, canvas.winfo_width())
+        height = max(50, canvas.winfo_height())
+        maximum = max(1, self.points[-1]["cumulative"])
+        for fraction in (0.25, 0.5, 0.75):
+            y = 16 + fraction * (height - 32)
+            canvas.create_line(
+                6, y, width - 6, y, fill=shade(COLORS["border"], 1.25), width=1
+            )
+        coords: list[float] = []
+        for index, point in enumerate(self.points):
+            x = 6 + index / max(1, len(self.points) - 1) * (width - 12)
+            y = height - 16 - point["cumulative"] / maximum * (height - 32)
+            coords.extend((x, y))
+        if len(coords) >= 4:
+            canvas.create_polygon(
+                [coords[0], height - 16] + coords + [coords[-2], height - 16],
+                fill=tint(COLORS["accent"], 0.16), outline="", smooth=True,
+            )
+            canvas.create_line(coords, fill=tint(COLORS["accent"], 0.45), width=5, smooth=True)
+            canvas.create_line(coords, fill=COLORS["accent"], width=2, smooth=True)
+        canvas.create_text(
+            6, 7, text=format_size(maximum), anchor="w",
+            fill=COLORS["text_muted"], font=FONT_TINY,
+        )
+        canvas.create_text(
+            6, height - 5, text="0", anchor="sw",
+            fill=COLORS["text_muted"], font=FONT_TINY,
+        )
+        first = self.points[0]["timestamp"][5:16]
+        last = self.points[-1]["timestamp"][5:16]
+        canvas.create_text(
+            width - 6, height - 5, text=f"{first} → {last}", anchor="se",
+            fill=COLORS["text_muted"], font=FONT_TINY,
         )
 
 

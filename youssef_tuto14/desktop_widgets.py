@@ -11,7 +11,17 @@ import customtkinter as ctk
 
 from . import config, utils
 from .config import COLORS
-from .modernui import MiniChart, shade, tint
+from .modernui import GradientStrip, MiniChart, tint
+from .utils import log
+
+# Rôles de la palette Or : or, champagne, ivoire et vert sauge uniquement.
+METRIC_ROLES = {
+    "cpu": "accent",
+    "ram": "green",
+    "gpu": "purple",
+    "net": "pink",
+    "disk": "orange",
+}
 
 METRICS: dict[str, dict] = {
     "cpu": {"label": "PROCESSEUR", "color": COLORS["accent"], "unit": "%"},
@@ -20,6 +30,12 @@ METRICS: dict[str, dict] = {
     "net": {"label": "RÉSEAU", "color": COLORS["pink"], "unit": ""},
     "disk": {"label": "STOCKAGE", "color": COLORS["orange"], "unit": "%"},
 }
+
+
+def refresh_metrics() -> None:
+    """Réaligne les couleurs des métriques sur la palette active (API inchangée)."""
+    for key, role in METRIC_ROLES.items():
+        METRICS[key]["color"] = COLORS[role]
 
 SIZES = {
     "Petit": {"width": 165, "height_factor": 40},
@@ -97,8 +113,9 @@ class WidgetControl(ctk.CTkToplevel):
         self.geometry(f"116x164+{max(6, widget.winfo_x() - 122)}+{max(6, widget.winfo_y())}")
 
         frame = ctk.CTkFrame(self, fg_color=COLORS["panel"], corner_radius=10,
-                             border_width=1, border_color=COLORS["border"])
+                             border_width=1, border_color=tint(COLORS["accent"], 0.55))
         frame.pack(fill="both", expand=True, padx=2, pady=2)
+        GradientStrip(frame, COLORS["accent"], height=3).pack(fill="x", padx=8, pady=(6, 0))
         ctk.CTkLabel(frame, text="TGC", font=("Cascadia Mono", 9, "bold"),
                      text_color=COLORS["accent"]).pack(pady=(6, 2))
         for text, command, color in (
@@ -171,9 +188,10 @@ class DesktopWidget(ctk.CTkToplevel):
             header, text="TGC  ·  LIVE", font=("Cascadia Mono", 10, "bold"),
             text_color=COLORS["accent"], anchor="w",
         ).pack(side="left")
+        opacity_percent = int(float(self.settings.get("opacity", 0.92)) * 100)
         ctk.CTkLabel(
             header,
-            text=self.settings.get("style", "compact").upper(),
+            text=f"{self.settings.get('style', 'compact').upper()}  ·  {opacity_percent}%",
             font=("Segoe UI", 8), text_color=COLORS["text_muted"],
         ).pack(side="right")
 
@@ -209,8 +227,8 @@ class DesktopWidget(ctk.CTkToplevel):
                 self.bars[key] = bar
 
         grip = ctk.CTkLabel(
-            self.frame, text="◢", font=("Segoe UI", 12),
-            text_color=COLORS["text_muted"],
+            self.frame, text="◢", font=("Segoe UI", 13, "bold"),
+            text_color=COLORS["accent"],
         )
         grip.pack(side="bottom", anchor="e", padx=(0, 6), pady=(0, 4))
         grip.bind("<ButtonPress-1>", self._resize_start)
@@ -357,6 +375,21 @@ class DesktopWidget(ctk.CTkToplevel):
         self._persist()
         self._close_menu()
 
+    def refresh_theme(self) -> None:
+        """Reconstruit le widget avec la palette active (clair ou sombre or)."""
+        refresh_metrics()
+        self._close_menu()
+        if self._control is not None:
+            try:
+                self._control.destroy()
+            except Exception:
+                pass
+            self._control = None
+        self._build()
+        self._apply_geometry()
+        self._sync_state()
+        self._update()
+
     def close(self) -> None:
         self.manager.remove(self.settings.get("id"), save=True)
         if self._control:
@@ -388,16 +421,17 @@ class DesktopWidget(ctk.CTkToplevel):
         menu.overrideredirect(True)
         menu.attributes("-topmost", True)
         menu.configure(fg_color=COLORS["panel"])
-        menu.geometry(f"190x330+{self.winfo_x() + 20}+{self.winfo_y() + 20}")
+        menu.geometry(f"190x352+{self.winfo_x() + 20}+{self.winfo_y() + 20}")
         frame = ctk.CTkFrame(
             menu, fg_color=COLORS["panel"], corner_radius=12,
             border_width=1, border_color=COLORS["border"],
         )
         frame.pack(fill="both", expand=True, padx=2, pady=2)
+        GradientStrip(frame, COLORS["accent"], height=3).pack(fill="x", padx=8, pady=(6, 0))
         ctk.CTkLabel(
-            frame, text="WIDGET TGC", font=("Cascadia Mono", 10, "bold"),
+            frame, text="WIDGET TGC  ·  OR", font=("Cascadia Mono", 10, "bold"),
             text_color=COLORS["accent"],
-        ).pack(pady=(10, 6))
+        ).pack(pady=(8, 6))
         buttons = [
             ("Verrouiller / Déverrouiller", self.toggle_lock, COLORS["accent"]),
             ("Masquer / Afficher", self.toggle_hidden, COLORS["green"]),
@@ -504,8 +538,18 @@ class WidgetManager:
         self.save()
 
     def restore_all(self) -> None:
+        refresh_metrics()
         for settings in list(self.settings):
             merged = {**DEFAULTS, **settings}
             widget = DesktopWidget(self.master, merged, self.monitor, self)
             self.widgets[merged["id"]] = widget
         utils.log(f"Widgets restaurés : {len(self.widgets)}")
+
+    def retheme_all(self) -> None:
+        """Réapplique la palette courante à tous les widgets du bureau."""
+        refresh_metrics()
+        for widget in list(self.widgets.values()):
+            try:
+                widget.refresh_theme()
+            except Exception as exc:
+                log(f"Thème widget : {exc}", "WARNING")

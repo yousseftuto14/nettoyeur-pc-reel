@@ -12,7 +12,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from . import utils
+from . import clean_history, utils
 from .utils import log
 
 
@@ -457,8 +457,12 @@ def empty_recycle_bin() -> bool:
         return False
 
 
-def clean_task(task: CleaningTask) -> CleaningResult:
-    """Exécute une tâche de nettoyage et retourne son résultat."""
+def clean_task(task: CleaningTask, *, record_history: bool = True) -> CleaningResult:
+    """Exécute une tâche de nettoyage et retourne son résultat.
+
+    ``record_history=False`` est utilisé par ``clean_tasks`` pour n'enregistrer
+    qu'une seule entrée par opération complète (pas de double comptage).
+    """
     result = CleaningResult(task_id=task.id, task_name=task.name)
     log(f"Début nettoyage : {task.name}")
 
@@ -489,6 +493,8 @@ def clean_task(task: CleaningTask) -> CleaningResult:
         f"{utils.format_size(result.freed_bytes)} libérés, "
         f"{result.deleted_count} supprimés, {result.skipped_count} ignorés"
     )
+    if record_history:
+        clean_history.record([result], source=f"tache:{task.id}")
     return result
 
 
@@ -502,8 +508,9 @@ def clean_tasks(
     for index, task in enumerate(tasks, start=1):
         if progress_callback:
             progress_callback(index, total, f"Nettoyage : {task.name}", 0)
-        result = clean_task(task)
+        result = clean_task(task, record_history=False)
         results.append(result)
         if progress_callback:
             progress_callback(index, total, f"Terminé : {task.name}", index / total)
+    clean_history.record(results, source="nettoyage")
     return results

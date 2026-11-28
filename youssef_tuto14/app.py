@@ -16,13 +16,13 @@ import customtkinter as ctk
 
 from . import (
     cleaner, config, desktop_widgets, duplicates, monitor, notifications,
-    processes, protection, settings, startup, storage, updater, utils,
+    processes, protection, settings, startup, storage, theme, updater, utils,
     version_history,
 )
 from .config import COLORS
 from . import modernui
 from .modernui import (
-    ModernList, NetworkCard, StatCard, schedule_paint, shade, tint,
+    FreedChart, ModernList, NetworkCard, StatCard, schedule_paint, shade, tint,
 )
 from .utils import log
 from .version import APP_TAGLINE, AUTHOR, VERSION
@@ -53,17 +53,60 @@ NAV = [
     ("about", "09", "À PROPOS"),
 ]
 
-CATEGORY_COLORS = {
-    "Quotidien": COLORS["accent"],
-    "Performance": COLORS["green"],
-    "Réseau": COLORS["info"],
-    "Confidentialité": COLORS["pink"],
-    "Navigateurs": COLORS["orange"],
-    "Windows": COLORS["accent"],
-    "Graphiques": COLORS["purple"],
-    "Développeur": COLORS["green"],
-    "Applications": COLORS["orange"],
+# Rôles de couleur (et non valeurs figées) : la palette peut basculer en sombre.
+CATEGORY_ROLES = {
+    "Quotidien": "accent",
+    "Performance": "green",
+    "Réseau": "info",
+    "Confidentialité": "pink",
+    "Navigateurs": "orange",
+    "Windows": "accent",
+    "Graphiques": "purple",
+    "Développeur": "green",
+    "Applications": "orange",
 }
+
+
+def security_summary() -> str:
+    """Texte factuel du panneau Sécurité, dérivé du code réellement exécuté."""
+    forbidden = ", ".join(config.FORBIDDEN_PATH_PARTS)
+    startup_keywords = ", ".join(
+        keyword for keyword in config.PROTECTED_STARTUP_KEYWORDS[:12]
+    )
+    return "\n".join(
+        [
+            "PÉRIMÈTRE — PANNEAU EN LECTURE SEULE",
+            "",
+            "CHEMINS JAMAIS NETTOYÉS",
+            f"Fragments interdits (utils.is_path_safe) : {forbidden}.",
+            "Cela couvre notamment System32, SysWOW64 et WinSxS.",
+            "",
+            "SÉCURITÉ WINDOWS — INTACTE",
+            "Aucune commande ne désactive Windows Defender, un antivirus ou le pare-feu.",
+            f"Entrées de démarrage verrouillées si leur nom contient : {startup_keywords}, …",
+            f"{len(config.PROTECTED_PROCESS_NAMES)} noms de processus critiques sont protégés "
+            "(config.PROTECTED_PROCESS_NAMES) et ne sont jamais terminés.",
+            "",
+            "NETTOYAGE",
+            f"{len(cleaner.get_tasks())} tâches reposent sur une whitelist de caches connus.",
+            "Aucun dossier privé d'un autre utilisateur n'est ciblé.",
+            "Les fichiers de cache concernés sont supprimés directement : ce sont des "
+            "fichiers régénérables, pas des documents personnels.",
+            "La tâche optionnelle « Corbeille » (désactivée par défaut) vide la Corbeille "
+            "uniquement si l'utilisateur la coche.",
+            "",
+            "RÉVERSIBILITÉ",
+            "Démarrage : valeurs déplacées vers la clé Software\\Microsoft\\TheGoldenClean\\"
+            "DisabledStartup (HKCU ou HKLM selon l'entrée) et raccourcis vers "
+            "%APPDATA%\\The Golden Clean\\backups\\startup.",
+            "Restauration possible à tout moment depuis l'onglet 04 DÉMARRAGE.",
+            "Doublons et fichiers choisis dans l'onglet STOCKAGE : envoi à la Corbeille Windows.",
+            "",
+            "JOURNALISATION",
+            "Chaque action est tracée dans %APPDATA%\\The Golden Clean\\the_golden_clean.log "
+            "et consultable dans l'onglet 08 JOURNAL.",
+        ]
+    )
 
 
 def _parse_log_entries(text: str) -> list[dict]:
@@ -112,8 +155,12 @@ class TheGoldenCleanApp(ctk.CTk):
         log(f"Démarrage The Golden Clean v{VERSION}")
         version_history.record_current_version(VERSION)
 
-        ctk.set_appearance_mode(config.APPEARANCE)
-        ctk.set_default_color_theme(config.COLOR_THEME)
+        # Palette persistée (Or / Clair ou Or / Sombre) appliquée avant tout widget.
+        theme.apply_theme()
+        try:
+            ctk.set_default_color_theme("gold")  # contrôles CTk génériques
+        except Exception:
+            ctk.set_default_color_theme(config.COLOR_THEME)  # fallback standard
         self.title(f"{config.APP_NAME}  {VERSION}")
         self.geometry("1420x900")
         self.minsize(1120, 720)
@@ -151,11 +198,14 @@ class TheGoldenCleanApp(ctk.CTk):
         self.duplicate_cancel: threading.Event | None = None
         self.duplicate_scanning = False
         self.selected_duplicate: int | None = None
+        self._ui_ready = False  # évite une reconstruction pendant l'initialisation
 
         self._build_sidebar()
         self._build_content()
         self.show_view("monitoring")
         self.widget_manager = desktop_widgets.WidgetManager(self, self.monitor_service)
+        theme.register_listener(self._on_theme_changed)
+        self._ui_ready = True
         self.monitor_service.start()
         self.widget_manager.restore_all()
         self.bind("<Configure>", self._on_root_configure)
@@ -173,6 +223,8 @@ class TheGoldenCleanApp(ctk.CTk):
         freed = sum(item.freed_bytes for item in results)
         settings.mark_auto_clean_done()
         log(f"Auto-nettoyage au démarrage : {utils.format_size(freed)} libérés")
+        if hasattr(self, "freed_chart"):
+            self.freed_chart.refresh()
 
     def _on_root_configure(self, event=None) -> None:
         """Suspend les canvas pendant le resize : aucun saccadé visible."""
@@ -210,10 +262,77 @@ class TheGoldenCleanApp(ctk.CTk):
         self.destroy()
 
     # ==================================================================
+    # Apparence : theme.apply_theme() est la fonction centralisée.
+    # ==================================================================
+    def _set_appearance(self, choice: str) -> None:
+        text = str(choice).strip().lower()
+        mode = "Dark" if "sombre" in text or "dark" in text else "Light"
+        if mode == theme.current_mode() and config.APPEARANCE == mode:
+            return
+        if self.cleaning_running or self.duplicate_scanning:
+            messagebox.showinfo(
+                "Apparence",
+                "Une opération est en cours. Le thème sera appliqué une fois terminée.",
+            )
+            self._refresh_appearance_buttons()
+            return
+        theme.apply_theme(mode, persist=True)
+
+    def _refresh_appearance_buttons(self) -> None:
+        """Met en évidence le mode courant dans l'onglet À propos."""
+        buttons = getattr(self, "appearance_buttons", {})
+        active = theme.current_mode()
+        for mode, button in buttons.items():
+            selected = mode == active
+            button.configure(
+                fg_color=COLORS["accent"] if selected else COLORS["panel_light"],
+                hover_color=tint(COLORS["accent"], 0.7) if selected else COLORS["border"],
+                text_color=COLORS["bg"] if selected else COLORS["text"],
+                border_width=1,
+                border_color=tint(COLORS["accent"], 0.5),
+            )
+
+    def _on_theme_changed(self, _mode: str) -> None:
+        """Bascula l'interface hors du callback du bouton (widget détruit ensuite)."""
+        if not self._ui_ready:
+            return
+        self.after(0, self._rebuild_ui)
+
+    def _rebuild_ui(self) -> None:
+        """Reconstruit les vues avec la palette active, sans toucher aux canvas en cours."""
+        if not self.winfo_exists():
+            return
+        # Ne détruire que la coquille : les Toplevel (widgets bureau) sont aussi
+        # des enfants de la racine Tk et doivent être restaurés séparément.
+        for name in ("sidebar", "content_root"):
+            shell = getattr(self, name, None)
+            if shell is not None:
+                try:
+                    shell.destroy()
+                except Exception:
+                    pass
+        self.views.clear()
+        self.nav_buttons.clear()
+        self.cleaning_vars.clear()
+        self.task_size_labels.clear()
+        self.selected_process = None
+        self.selected_startup = None
+        self.selected_disabled = None
+        self.selected_file = None
+        self.selected_folder = None
+        self.selected_duplicate = None
+        self._build_sidebar()
+        self._build_content()
+        self.show_view(self.current_view)
+        self.widget_manager.retheme_all()
+        log(f"Interface reconstruite — apparence {theme.current_mode()}.")
+
+    # ==================================================================
     # Coquille
     # ==================================================================
     def _build_sidebar(self) -> None:
         sidebar = ctk.CTkFrame(self, width=228, corner_radius=0, fg_color=COLORS["bg"])
+        self.sidebar = sidebar
         sidebar.grid(row=0, column=0, sticky="nsew")
         sidebar.grid_rowconfigure(99, weight=1)
 
@@ -272,12 +391,13 @@ class TheGoldenCleanApp(ctk.CTk):
         if not utils.is_admin():
             ctk.CTkButton(
                 bottom, text="ÉLÉVATION ADMIN", font=FONT_SMALL, height=28,
-                fg_color=COLORS["orange"], hover_color="#D9930F",
-                text_color="#160F05", command=utils.request_admin,
+                fg_color=COLORS["orange"], hover_color=tint(COLORS["orange"], 0.8),
+                text_color=COLORS["bg"], command=utils.request_admin,
             ).pack(fill="x", padx=10, pady=(0, 10))
 
     def _build_content(self) -> None:
         root = ctk.CTkFrame(self, fg_color=COLORS["bg"], corner_radius=0)
+        self.content_root = root
         root.grid(row=0, column=1, sticky="nsew")
         root.grid_columnconfigure(0, weight=1)
         root.grid_rowconfigure(2, weight=1)
@@ -356,6 +476,8 @@ class TheGoldenCleanApp(ctk.CTk):
             self._refresh_processes()
         elif key == "cleaning":
             self._populate_tasks()
+            if hasattr(self, "freed_chart"):
+                self.freed_chart.refresh()
         elif key == "startup":
             self._refresh_startup()
         elif key == "storage":
@@ -547,7 +669,13 @@ class TheGoldenCleanApp(ctk.CTk):
             toolbar, textvariable=self.process_search, placeholder_text="Rechercher…",
             width=170, height=32, font=FONT_SMALL,
         ).pack(side="right")
-        self.process_search.trace_add("write", self._on_search_change)
+        previous_trace = getattr(self, "_search_trace", None)
+        if previous_trace:
+            try:
+                self.process_search.trace_remove("write", previous_trace)
+            except Exception:
+                pass
+        self._search_trace = self.process_search.trace_add("write", self._on_search_change)
 
         actions = ctk.CTkFrame(parent, fg_color="transparent")
         actions.grid(row=1, column=0, sticky="ew", pady=(0, 8))
@@ -826,6 +954,9 @@ class TheGoldenCleanApp(ctk.CTk):
             fg_color=COLORS["panel_light"], hover_color=COLORS["border"],
             command=self._estimate_sizes,
         ).pack(fill="x", padx=16, pady=(4, 6))
+        self.freed_chart = FreedChart(right, height=96)
+        self.freed_chart.pack(fill="x", padx=16, pady=(2, 8))
+        self.freed_chart.refresh()
         self.auto_clean_var = ctk.BooleanVar(
             value=bool(self.preferences.get("auto_clean", False))
         )
@@ -862,7 +993,7 @@ class TheGoldenCleanApp(ctk.CTk):
                 checkbox_width=18, checkbox_height=18,
                 fg_color=COLORS["accent"], hover_color=tint(COLORS["accent"], 0.7),
             ).pack(side="left")
-            color = CATEGORY_COLORS.get(task.category, COLORS["accent"])
+            color = COLORS[CATEGORY_ROLES.get(task.category, "accent")]
             ctk.CTkLabel(
                 top, text=task.name, font=FONT_BODY,
                 text_color=COLORS["text"], anchor="w",
@@ -907,6 +1038,8 @@ class TheGoldenCleanApp(ctk.CTk):
         for task in dns:
             cleaner.clean_task(task)
         self._refresh_processes()
+        if hasattr(self, "freed_chart"):
+            self.freed_chart.refresh()
         self._report("MODE PERFORMANCE", results)
 
     def _export_report(self) -> None:
@@ -1080,6 +1213,8 @@ class TheGoldenCleanApp(ctk.CTk):
         self.result_box.insert("1.0", "\n".join(lines))
         self.result_box.configure(state="disabled")
         log(f"Nettoyage : {utils.format_size(freed)} libérés")
+        if hasattr(self, "freed_chart"):
+            self.freed_chart.refresh()
 
     # ==================================================================
     # Démarrage
@@ -1666,7 +1801,7 @@ class TheGoldenCleanApp(ctk.CTk):
         ctk.CTkButton(
             actions, text="ANALYSER LE STOCKAGE", font=FONT_SMALL,
             fg_color=COLORS["accent"], hover_color=COLORS["accent_hover"],
-            text_color="#FFFFFF", height=34, corner_radius=12,
+            text_color=COLORS["bg"], height=34, corner_radius=12,
             command=lambda: self.show_view("storage"),
         ).pack(side="left", padx=(0, 8))
         ctk.CTkButton(
@@ -2066,16 +2201,20 @@ class TheGoldenCleanApp(ctk.CTk):
 
     def _build_about(self, parent: ctk.CTkFrame) -> None:
         parent.grid_columnconfigure(0, weight=1)
+        scroll = ctk.CTkScrollableFrame(parent, fg_color="transparent")
+        scroll.pack(fill="both", expand=True, padx=40, pady=16)
+        scroll.grid_columnconfigure(0, weight=1)
+
         card = ctk.CTkFrame(
-            parent, fg_color=COLORS["panel"], corner_radius=20,
+            scroll, fg_color=COLORS["panel"], corner_radius=20,
             border_width=1, border_color=COLORS["border"],
         )
-        card.grid(row=0, column=0, sticky="nsew", padx=60, pady=24)
+        card.grid(row=0, column=0, sticky="ew")
         card.grid_columnconfigure(0, weight=1)
         ctk.CTkLabel(
             card, text="TGC", font=("Cascadia Mono", 42, "bold"),
             text_color=COLORS["accent"],
-        ).pack(pady=(30, 6))
+        ).pack(pady=(26, 6))
         ctk.CTkLabel(
             card, text="The Golden Clean", font=("Segoe UI", 24, "bold"),
             text_color=COLORS["text"],
@@ -2094,23 +2233,45 @@ class TheGoldenCleanApp(ctk.CTk):
             font=("Segoe UI", 12, "bold"),
             fg_color=COLORS["accent"],
             hover_color=COLORS["accent_hover"],
-            text_color="#FFFFFF",
+            text_color=COLORS["bg"],
             height=36,
             corner_radius=12,
             command=self._check_updates,
-        ).pack(pady=(0, 16))
+        ).pack(pady=(0, 14))
         for fact in (
             "Télémétrie temps réel : CPU · RAM · GPU · Réseau · Disque",
             f"{len(cleaner.get_tasks())} modules de nettoyage certifiés sûrs",
-            "Analyse du stockage + widgets bureau persistants",
+            "Historique réel de l'espace libéré + widgets bureau persistants",
+            "Or / Clair et Or / Sombre au choix",
             "Windows 10 / 11  ·  moteur de monitoring séparé",
         ):
             ctk.CTkLabel(
                 card, text=fact, font=FONT_BODY, text_color=COLORS["text_muted"]
             ).pack(pady=2)
+
+        ctk.CTkLabel(
+            card, text="APPARENCE", font=FONT_H2, text_color=COLORS["text"]
+        ).pack(pady=(22, 8))
+        appearance_row = ctk.CTkFrame(card, fg_color="transparent")
+        self.appearance_buttons: dict[str, ctk.CTkButton] = {}
+        for label, mode in (("Or / Clair", "Light"), ("Or / Sombre", "Dark")):
+            button = ctk.CTkButton(
+                appearance_row, text=label, width=150, height=34, font=FONT_BODY,
+                command=lambda selected_mode=mode: self._set_appearance(selected_mode),
+            )
+            button.pack(side="left", padx=(0, 8))
+            self.appearance_buttons[mode] = button
+        self._refresh_appearance_buttons()
+        appearance_row.pack(pady=(0, 4))
+        ctk.CTkLabel(
+            card,
+            text="Choix enregistré dans settings.json — conservé au prochain démarrage.",
+            font=FONT_SMALL, text_color=COLORS["text_muted"],
+        ).pack(pady=(0, 12))
+
         ctk.CTkLabel(
             card, text="ENGAGEMENTS", font=FONT_H2, text_color=COLORS["text"]
-        ).pack(pady=(24, 10))
+        ).pack(pady=(12, 10))
         for item in (
             "Zéro fichier système modifié.",
             "Defender, antivirus et pare-feu jamais touchés.",
@@ -2122,10 +2283,25 @@ class TheGoldenCleanApp(ctk.CTk):
                 card, text=f"−  {item}", font=FONT_BODY,
                 text_color=COLORS["text"], anchor="w",
             ).pack(fill="x", padx=80, pady=3)
+
+        ctk.CTkLabel(
+            card, text="SÉCURITÉ — CE QUE L'APP NE TOUCHE JAMAIS",
+            font=FONT_H2, text_color=COLORS["text"],
+        ).pack(pady=(22, 8))
+        security_box = ctk.CTkTextbox(
+            card, height=300, font=FONT_SMALL, wrap="word",
+            fg_color=COLORS["bg"], text_color=COLORS["text"],
+            border_width=1, border_color=COLORS["border"],
+            corner_radius=12,
+        )
+        security_box.pack(fill="x", padx=20, pady=(0, 12))
+        security_box.insert("1.0", security_summary())
+        security_box.configure(state="disabled")  # panneau strictement en lecture seule
+
         ctk.CTkLabel(
             card, text="FLUIDE. PROPRE. SÉCURISÉ.  —  YOUSSEF",
             font=("Cascadia Mono", 11), text_color=COLORS["accent"],
-        ).pack(pady=(24, 28))
+        ).pack(pady=(16, 24))
 
     def _check_updates(self) -> None:
         """Vérification GitHub en arrière-plan (l'UI reste fluide)."""
