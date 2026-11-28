@@ -18,7 +18,7 @@ import customtkinter as ctk
 import winreg
 
 APP_NAME = "The Golden Clean"
-VERSION = "4.9.0"
+VERSION = "5.0.0"
 PUBLISHER = "The Golden Clean"
 UNINSTALL_KEY = r"Software\Microsoft\Windows\CurrentVersion\Uninstall\TheGoldenClean"
 

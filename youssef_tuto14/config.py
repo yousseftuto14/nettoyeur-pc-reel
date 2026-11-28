@@ -11,7 +11,7 @@ from pathlib import Path
 
 APP_NAME = "The Golden Clean"
 APP_TAGLINE = "The Golden Clean"
-VERSION = "4.9.0"
+VERSION = "5.0.0"
 AUTHOR = "Youssef"
 
 # Dépôt GitHub hébergeant les Releases de la version PC.
@@ -29,6 +29,7 @@ WHITELIST_FILE = APP_DATA / "protected_apps.json"
 WIDGETS_FILE = APP_DATA / "widgets.json"
 SETTINGS_FILE = APP_DATA / "settings.json"
 CLEAN_HISTORY_FILE = APP_DATA / "clean_history.json"
+PROFILES_FILE = APP_DATA / "profiles.json"
 
 # Monitoring temps réel
 HISTORY_LENGTH = 48          # points par courbe (moins = plus fluide)

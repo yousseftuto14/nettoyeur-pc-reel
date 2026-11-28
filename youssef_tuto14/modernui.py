@@ -25,6 +25,7 @@ FONT_TINY = ("Segoe UI", 10)
 # ---------------------------------------------------------------------------
 PAINT_PAUSED = False
 PERFORMANCE_MODE = False  # rendu allégé ; n'affecte ni le nettoyage ni le monitoring
+LOW_INK = False  # rendu plat ; compatible avec les 3 palettes et le mode performance
 _pending_paints: dict[int, str] = {}
 
 
@@ -32,6 +33,17 @@ def set_performance_mode(enabled: bool) -> None:
     """Active/désactive le rendu allégé (immédiat, sans reconstruire l'UI)."""
     global PERFORMANCE_MODE
     PERFORMANCE_MODE = bool(enabled)
+
+
+def set_low_ink(enabled: bool) -> None:
+    """Active/désactive le rendu plat (faible encre), sans toucher au rendu réel."""
+    global LOW_INK
+    LOW_INK = bool(enabled)
+
+
+def low_ink() -> bool:
+    """État du rendu faible encre (utilisé par les canvas)."""
+    return LOW_INK
 
 
 def paint_delay(delay: int) -> int:
@@ -76,6 +88,10 @@ def shade(hex_color: str, factor: float) -> str:
         channels = [int(value[i : i + 2], 16) for i in (0, 2, 4)]
     except ValueError:
         return COLORS["panel_light"]
+    if LOW_INK:
+        # Aucun dégradé : une couleur plate pour les traits, une surface unie
+        # pour les fonds/halos. Le texte garde sa couleur d'origine.
+        return COLORS["border"] if factor >= 1 else COLORS["panel_light"]
     return "#" + "".join(
         f"{max(0, min(255, int(channel * factor))):02x}" for channel in channels
     )
@@ -88,6 +104,10 @@ def tint(hex_color: str, strength: float) -> str:
         channels = [int(value[i : i + 2], 16) for i in (0, 2, 4)]
     except ValueError:
         return COLORS["panel_light"]
+    if LOW_INK:
+        # Faible encre : pas de mélange progressif, donc pas de halo ni
+        # d'ombrage. Les valeurs faibles servent de fond, les fortes de texte.
+        return COLORS["panel_light"] if strength < 0.5 else hex_color
     amount = max(0.0, min(1.0, strength))
     return "#" + "".join(
         f"{int(255 * (1 - amount) + channel * amount):02x}" for channel in channels
@@ -103,6 +123,8 @@ def round_rect(
     width: int = 1,
 ) -> None:
     """Rectangle arrondi dessiné à la main (le Canvas natif n'en a pas)."""
+    if LOW_INK:
+        radius = min(radius, 2.0)  # coins plats, pas d'effet néon
     points: list[tuple[float, float]] = []
     corners = (
         (x2 - radius, y1 + radius, -90),
@@ -136,10 +158,11 @@ class GradientStrip(ctk.CTkFrame):
     def _paint(self) -> None:
         self.canvas.delete("all")
         width = max(10, self.canvas.winfo_width())
-        # Gradient coûteux désactivé en mode performance : bande unie.
-        if PERFORMANCE_MODE:
+        # Gradient désactivé en performance ou faible encre : bande unie.
+        if PERFORMANCE_MODE or LOW_INK:
             self.canvas.create_rectangle(
-                0, 0, width, 4, fill=tint(self.color, 0.75), outline=""
+                0, 0, width, 2 if LOW_INK else 4,
+                fill=self.color if LOW_INK else tint(self.color, 0.75), outline="",
             )
             return
         steps = 40
@@ -191,20 +214,21 @@ class NeonGauge(ctk.CTkFrame):
         canvas.delete("all")
         size = self.size
         box = (8, 8, size - 8, size - 8)
-        # Halo néon supprimé en mode performance (dessin coûteux).
-        if not PERFORMANCE_MODE:
+        # Halo néon supprimé en performance ou faible encre (dessin coûteux).
+        if not PERFORMANCE_MODE and not LOW_INK:
             for width, factor in ((16, 0.10), (12, 0.16)):
                 canvas.create_arc(
                     *box, start=135, extent=-(self.current / 100) * 270,
                     style="arc", width=width, outline=tint(self.color, factor),
                 )
+        track_width = 4 if LOW_INK else 8
         canvas.create_arc(
-            *box, start=135, extent=-270, style="arc", width=8,
+            *box, start=135, extent=-270, style="arc", width=track_width,
             outline=tint(self.color, 0.16),
         )
         canvas.create_arc(
             *box, start=135, extent=-(self.current / 100) * 270,
-            style="arc", width=8, outline=self.color,
+            style="arc", width=track_width, outline=self.color,
         )
         text = "—" if not self.available else f"{self.current:.0f}{self.suffix}"
         canvas.create_text(
@@ -255,17 +279,21 @@ class MiniChart(ctk.CTkFrame):
             points.append((x, y))
         coords = [coordinate for point in points for coordinate in point]
         if len(coords) >= 4:
-            canvas.create_polygon(
-                [points[0][0], height] + coords + [points[-1][0], height],
-                fill=tint(self.color, 0.16), outline="", smooth=True,
+            if not LOW_INK:
+                canvas.create_polygon(
+                    [points[0][0], height] + coords + [points[-1][0], height],
+                    fill=tint(self.color, 0.16), outline="", smooth=True,
+                )
+                canvas.create_line(coords, fill=tint(self.color, 0.45), width=5, smooth=True)
+            canvas.create_line(
+                coords, fill=self.color, width=1 if LOW_INK else 2, smooth=True
             )
-            canvas.create_line(coords, fill=tint(self.color, 0.45), width=5, smooth=True)
-            canvas.create_line(coords, fill=self.color, width=2, smooth=True)
         last_x, last_y = points[-1]
-        canvas.create_oval(
-            last_x - 5, last_y - 5, last_x + 5, last_y + 5,
-            fill=tint(self.color, 0.25), outline="",
-        )
+        if not LOW_INK:
+            canvas.create_oval(
+                last_x - 5, last_y - 5, last_x + 5, last_y + 5,
+                fill=tint(self.color, 0.25), outline="",
+            )
         canvas.create_oval(
             last_x - 2.5, last_y - 2.5, last_x + 2.5, last_y + 2.5,
             fill=self.color, outline="",
@@ -344,7 +372,7 @@ class FreedChart(ctk.CTkFrame):
         width = max(80, canvas.winfo_width())
         height = max(50, canvas.winfo_height())
         maximum = max(1, self.points[-1]["cumulative"])
-        for fraction in (0.25, 0.5, 0.75):
+        for fraction in ((0.5,) if LOW_INK else (0.25, 0.5, 0.75)):
             y = 16 + fraction * (height - 32)
             canvas.create_line(
                 6, y, width - 6, y, fill=shade(COLORS["border"], 1.25), width=1
@@ -355,12 +383,17 @@ class FreedChart(ctk.CTkFrame):
             y = height - 16 - point["cumulative"] / maximum * (height - 32)
             coords.extend((x, y))
         if len(coords) >= 4:
-            canvas.create_polygon(
-                [coords[0], height - 16] + coords + [coords[-2], height - 16],
-                fill=tint(COLORS["accent"], 0.16), outline="", smooth=True,
+            if not LOW_INK:
+                canvas.create_polygon(
+                    [coords[0], height - 16] + coords + [coords[-2], height - 16],
+                    fill=tint(COLORS["accent"], 0.16), outline="", smooth=True,
+                )
+                canvas.create_line(
+                    coords, fill=tint(COLORS["accent"], 0.45), width=5, smooth=True
+                )
+            canvas.create_line(
+                coords, fill=COLORS["accent"], width=1 if LOW_INK else 2, smooth=True
             )
-            canvas.create_line(coords, fill=tint(COLORS["accent"], 0.45), width=5, smooth=True)
-            canvas.create_line(coords, fill=COLORS["accent"], width=2, smooth=True)
         canvas.create_text(
             6, 7, text=format_size(maximum), anchor="w",
             fill=COLORS["text_muted"], font=FONT_TINY,

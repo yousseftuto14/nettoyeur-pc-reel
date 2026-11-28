@@ -32,6 +32,7 @@ METRICS: dict[str, dict] = {
 }
 
 PERFORMANCE_MODE = False  # rafraîchissement allégé, sans couper le monitoring
+LOW_INK = False  # rendu plat (faible encre), sans couper le monitoring
 WIDGET_REFRESH_MS = 700
 
 
@@ -39,6 +40,12 @@ def set_performance_mode(enabled: bool) -> None:
     """Ralentit les widgets bureau en mode performance (réversible)."""
     global PERFORMANCE_MODE
     PERFORMANCE_MODE = bool(enabled)
+
+
+def set_low_ink(enabled: bool) -> None:
+    """Active le rendu plat des widgets (opacité pleine, pas de dégradé)."""
+    global LOW_INK
+    LOW_INK = bool(enabled)
 
 
 def widget_refresh_ms() -> int:
@@ -121,14 +128,20 @@ class WidgetControl(ctk.CTkToplevel):
         self.widget_ref = widget
         self.overrideredirect(True)
         self.attributes("-topmost", True)
-        self.attributes("-alpha", 0.95)
+        self.attributes("-alpha", 1.0 if LOW_INK else 0.95)
         self.configure(fg_color=COLORS["panel"])
         self.geometry(f"116x164+{max(6, widget.winfo_x() - 122)}+{max(6, widget.winfo_y())}")
 
-        frame = ctk.CTkFrame(self, fg_color=COLORS["panel"], corner_radius=10,
-                             border_width=1, border_color=tint(COLORS["accent"], 0.55))
+        frame = ctk.CTkFrame(
+            self, fg_color=COLORS["panel"], corner_radius=2 if LOW_INK else 10,
+            border_width=0 if LOW_INK else 1,
+            border_color=COLORS["accent"] if LOW_INK else tint(COLORS["accent"], 0.55),
+        )
         frame.pack(fill="both", expand=True, padx=2, pady=2)
-        GradientStrip(frame, COLORS["accent"], height=3).pack(fill="x", padx=8, pady=(6, 0))
+        if not LOW_INK:
+            GradientStrip(frame, COLORS["accent"], height=3).pack(
+                fill="x", padx=8, pady=(6, 0)
+            )
         ctk.CTkLabel(frame, text="TGC", font=("Cascadia Mono", 9, "bold"),
                      text_color=COLORS["accent"]).pack(pady=(6, 2))
         for text, command, color in (
@@ -139,7 +152,8 @@ class WidgetControl(ctk.CTkToplevel):
         ):
             ctk.CTkButton(
                 frame, text=text, height=24, font=("Segoe UI", 9),
-                fg_color=tint(color, 0.16), text_color=color, command=command,
+                fg_color=COLORS["panel"] if LOW_INK else tint(color, 0.16),
+                text_color=color, command=command,
             ).pack(fill="x", padx=6, pady=2)
 
     def place_near(self) -> None:
@@ -190,8 +204,8 @@ class DesktopWidget(ctk.CTkToplevel):
         self.charts: dict[str, MiniChart] = {}
 
         self.frame = ctk.CTkFrame(
-            self, fg_color=COLORS["panel"], corner_radius=14,
-            border_width=1, border_color=COLORS["border"],
+            self, fg_color=COLORS["panel"], corner_radius=2 if LOW_INK else 14,
+            border_width=0 if LOW_INK else 1, border_color=COLORS["border"],
         )
         self.frame.pack(fill="both", expand=True, padx=2, pady=2)
 
@@ -226,13 +240,14 @@ class DesktopWidget(ctk.CTkToplevel):
             )
             value.pack(side="right")
             self.values[key] = value
-            if dashboard:
+            if dashboard and not LOW_INK:
                 chart = MiniChart(row, color=spec["color"], height=46, max_value=100)
                 chart.pack(fill="x", pady=(4, 0))
                 self.charts[key] = chart
             else:
+                # Faible encre : une barre plate remplace la courbe remplie.
                 bar = ctk.CTkProgressBar(
-                    row, height=7 if not dashboard else 10,
+                    row, height=5 if LOW_INK else (7 if not dashboard else 10),
                     progress_color=spec["color"], fg_color=COLORS["border"],
                 )
                 bar.set(0)
@@ -269,7 +284,12 @@ class DesktopWidget(ctk.CTkToplevel):
 
     def _apply_opacity(self) -> None:
         value = float(self.settings.get("opacity", 0.92))
-        self.attributes("-alpha", max(0.12, min(1.0, value)))
+        if LOW_INK:
+            # Faible encre = aucune transparence, même si un widget a été
+            # réglé opaque à 40 % auparavant (réglage conservé tel quel).
+            self.attributes("-alpha", 1.0)
+        else:
+            self.attributes("-alpha", max(0.12, min(1.0, value)))
 
     def _sync_state(self) -> None:
         if self.settings.get("hidden"):
@@ -389,7 +409,7 @@ class DesktopWidget(ctk.CTkToplevel):
         self._close_menu()
 
     def refresh_theme(self) -> None:
-        """Reconstruit le widget avec la palette active (Or / Clair, Or / Sombre, Bleu Nuit)."""
+        """Reconstruit le widget avec la palette active et le mode faible encre."""
         refresh_metrics()
         self._close_menu()
         if self._control is not None:
@@ -436,11 +456,14 @@ class DesktopWidget(ctk.CTkToplevel):
         menu.configure(fg_color=COLORS["panel"])
         menu.geometry(f"190x352+{self.winfo_x() + 20}+{self.winfo_y() + 20}")
         frame = ctk.CTkFrame(
-            menu, fg_color=COLORS["panel"], corner_radius=12,
-            border_width=1, border_color=COLORS["border"],
+            menu, fg_color=COLORS["panel"], corner_radius=2 if LOW_INK else 12,
+            border_width=0 if LOW_INK else 1, border_color=COLORS["border"],
         )
         frame.pack(fill="both", expand=True, padx=2, pady=2)
-        GradientStrip(frame, COLORS["accent"], height=3).pack(fill="x", padx=8, pady=(6, 0))
+        if not LOW_INK:
+            GradientStrip(frame, COLORS["accent"], height=3).pack(
+                fill="x", padx=8, pady=(6, 0)
+            )
         ctk.CTkLabel(
             frame, text="WIDGET TGC  ·  OR", font=("Cascadia Mono", 10, "bold"),
             text_color=COLORS["accent"],
@@ -460,7 +483,8 @@ class DesktopWidget(ctk.CTkToplevel):
         for text, command, color in buttons:
             ctk.CTkButton(
                 frame, text=text, height=25, font=("Segoe UI", 10),
-                fg_color=tint(color, 0.14), text_color=color, command=command,
+                fg_color=COLORS["panel"] if LOW_INK else tint(color, 0.14),
+                text_color=color, command=command,
             ).pack(fill="x", padx=8, pady=2)
         self._menu = menu
 

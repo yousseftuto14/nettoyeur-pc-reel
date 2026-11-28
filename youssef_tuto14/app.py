@@ -3,10 +3,20 @@
 from __future__ import annotations
 
 import csv
+import hashlib
+import http.client
 import json
+import os
 import queue
+import re
+import shutil
+import subprocess
 import sys
 import threading
+import urllib.error
+import urllib.parse
+import urllib.request
+import webbrowser
 from datetime import datetime
 from pathlib import Path
 from tkinter import filedialog, messagebox
@@ -15,9 +25,9 @@ from types import SimpleNamespace
 import customtkinter as ctk
 
 from . import (
-    cleaner, clean_history, config, desktop_widgets, duplicates, monitor, notifications,
-    processes, protection, settings, startup, storage, theme, updater, utils,
-    version_history,
+    cleaner, clean_history, clean_profiles, config, desktop_widgets, duplicates, monitor,
+    notifications, preferences_io, processes, protection, settings, startup, storage,
+    theme, updater, utils, version_history,
 )
 from .config import COLORS
 from . import modernui
@@ -52,6 +62,7 @@ NAV = [
     ("statistics", "08", "STATISTIQUES"),
     ("log", "09", "JOURNAL"),
     ("about", "10", "À PROPOS"),
+    ("dev", "11", "CONSOLE DEV"),
 ]
 
 # Rôles de couleur (et non valeurs figées) : la palette peut basculer en sombre.
@@ -149,6 +160,298 @@ def _parse_log_entries(text: str) -> list[dict]:
     return entries
 
 
+def _log_line_fields(raw: str) -> dict:
+    """Décompose une ligne réelle du journal sans jamais la modifier."""
+    line = raw.strip()
+    timestamp = action = detail = ""
+    if line.startswith("[") and "]" in line:
+        first_end = line.find("]")
+        timestamp = line[1:first_end].strip()
+        rest = line[first_end + 1:].strip()
+        if rest.startswith("["):
+            second_end = rest.find("]")
+            if second_end != -1:
+                action = rest[1:second_end].strip()
+                detail = rest[second_end + 1:].strip()
+            else:
+                detail = rest
+        else:
+            detail = rest
+    elif "|" in line:
+        parts = line.split("|", 2)
+        timestamp = parts[0].strip()
+        action = parts[1].strip()
+        detail = parts[2].strip() if len(parts) > 2 else ""
+    else:
+        detail = line
+    return {
+        "raw": raw,
+        "timestamp": timestamp,
+        "action": action,
+        "detail": detail,
+        "date": timestamp[:10] if len(timestamp) >= 10 and timestamp[4:5] == "-" else "",
+        "haystack": line.casefold(),
+    }
+
+
+def _valid_log_date(value) -> str:
+    """Retourne une date AAAA-MM-JJ valide, ou '' si le filtre est ignoré."""
+    text = str(value or "").strip()
+    if not text:
+        return ""
+    try:
+        datetime.strptime(text, "%Y-%m-%d")
+    except ValueError:
+        return ""
+    return text
+
+
+def filter_log_lines(
+    text: str, query: str = "", start_date: str = "", end_date: str = "",
+    category: str = "",
+) -> tuple[list[str], int, list[str]]:
+    """Filtre les lignes réelles du journal.
+
+    Retourne ``(lignes correspondantes, nombre total de lignes, actions vues)``.
+    Aucune ligne n'est réécrite : seul l'affichage est filtré.
+    """
+    fields = [_log_line_fields(line) for line in text.splitlines()]
+    needle = str(query or "").strip().casefold()
+    start = _valid_log_date(start_date)
+    end = _valid_log_date(end_date)
+    wanted = str(category or "").strip().casefold()
+    if wanted in ("", "toutes", "all"):
+        wanted = ""
+    selected: list[str] = []
+    actions: set[str] = set()
+    for item in fields:
+        if item["action"]:
+            actions.add(item["action"])
+        if needle and needle not in item["haystack"]:
+            continue
+        if start and (not item["date"] or item["date"] < start):
+            continue
+        if end and (not item["date"] or item["date"] > end):
+            continue
+        if wanted and item["action"].casefold() != wanted:
+            continue
+        selected.append(item["raw"])
+    return selected, len(fields), sorted(actions)
+
+
+# ---------------------------------------------------------------------------
+# Console DEV — suivi des deux projets, versions, builds et publication stable.
+# Aucune action n'est déclenchée automatiquement : tout passe par un clic.
+# ---------------------------------------------------------------------------
+DEV_PC_ROOT = Path(r"C:\Users\youssef\Documents\netoiyage pc\YoussefTuto14")
+DEV_FLUTTER_ROOT = Path(r"C:\Users\youssef\Documents\netoiyage pc\YoussefTuto14Flutter")
+DEV_REPOS = {
+    "pc": {
+        "label": "PC",
+        "root": DEV_PC_ROOT,
+        "repo": "yousseftuto14/the-golden-clean",
+        "id": "1475274218",
+        "artifact": DEV_PC_ROOT / "dist" / "Installateur The Golden Clean.exe",
+    },
+    "android": {
+        "label": "ANDROID",
+        "root": DEV_FLUTTER_ROOT,
+        "repo": "yousseftuto14/the-golden-clean-android",
+        "id": "1475116472",
+        "artifact": DEV_FLUTTER_ROOT / "build" / "app" / "outputs" / "flutter-apk" / "app-release.apk",
+    },
+}
+DEV_EXCLUDED_DIRS = {"build", "dist", ".git", "__pycache__", ".dart_tool", ".idea"}
+DEV_EXCLUDED_SUFFIXES = (
+    ".exe", ".msi", ".spec", ".pyc", ".dll", ".so", ".dmg", ".apk", ".app", ".bin",
+)
+SEMVER_RE = re.compile(r"^\d+\.\d+\.\d+$")
+DEV_MAX_WATCHED_FILES = 4000
+
+
+def _dev_read_version(path: Path, pattern: str) -> str:
+    try:
+        match = re.search(pattern, path.read_text(encoding="utf-8", errors="replace"))
+        return match.group(1) if match else "—"
+    except Exception:
+        return "—"
+
+
+def _dev_semver_ok(value) -> bool:
+    """Stable uniquement : aucun suffixe '-beta', '-rc', etc."""
+    return bool(SEMVER_RE.fullmatch(str(value or "").strip()))
+
+
+def _dev_artifact_info(path: Path) -> tuple[int, str]:
+    """Taille réelle et SHA-256 d'un artefact existant."""
+    if not path.is_file():
+        return 0, "—"
+    digest = hashlib.sha256()
+    size = 0
+    with path.open("rb") as handle:
+        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+            size += len(chunk)
+            digest.update(chunk)
+    return size, digest.hexdigest()
+
+
+def _dev_scan_tree(root: Path) -> dict[str, tuple[int, int]]:
+    """mtime_ns + taille des sources ; dossiers d'artefacts et binaires exclus."""
+    snapshot: dict[str, tuple[int, int]] = {}
+    if not root.is_dir():
+        return snapshot
+    for directory, dirnames, filenames in os.walk(root):
+        dirnames[:] = [name for name in dirnames if name not in DEV_EXCLUDED_DIRS]
+        for name in filenames:
+            if name.lower().endswith(DEV_EXCLUDED_SUFFIXES):
+                continue
+            path = Path(directory) / name
+            try:
+                stat = path.stat()
+            except OSError:
+                continue
+            snapshot[str(path.relative_to(root))] = (stat.st_mtime_ns, stat.st_size)
+            if len(snapshot) >= DEV_MAX_WATCHED_FILES:
+                return snapshot
+    return snapshot
+
+
+def _dev_git_output(root: Path, *args: str) -> str:
+    """Commande git en lecture seule, jamais de modification du dépôt."""
+    try:
+        done = subprocess.run(
+            ["git", "-C", str(root), *args],
+            capture_output=True, text=True, timeout=10,
+        )
+    except Exception as exc:
+        return f"git indisponible : {type(exc).__name__}"
+    if done.returncode != 0:
+        return (done.stderr or "git : commande en échec").strip()[:2000]
+    return (done.stdout or "(aucune différence)").strip()[:4000]
+
+
+def _dev_github_token() -> str:
+    """PAT via git credential fill uniquement ; jamais affiché ni journalisé."""
+    result = subprocess.run(
+        ["git", "credential", "fill"],
+        input="protocol=https\nhost=github.com\n\n",
+        capture_output=True, text=True, timeout=20,
+    )
+    if result.returncode != 0:
+        raise RuntimeError("git credential fill a échoué (identifiants GitHub indisponibles).")
+    token = username = ""
+    for line in result.stdout.splitlines():
+        if "=" in line:
+            key, value = line.split("=", 1)
+            if key.strip().lower() == "password":
+                token = value.strip()
+            elif key.strip().lower() == "username":
+                username = value.strip()
+    if not token and username.startswith(("ghp_", "github_pat_", "gho_", "ghu_", "ghs_")):
+        token = username  # certains helpers stockent le PAT comme identifiant
+    if not token:
+        raise RuntimeError("Aucun token GitHub renvoyé par git credential fill.")
+    return token
+
+
+def _dev_http_json(method: str, url: str, token: str, payload: dict | None = None) -> dict:
+    """Appel API minimal ; le token ne sort jamais de la mémoire."""
+    data = json.dumps(payload).encode("utf-8") if payload is not None else None
+    headers = {
+        "Authorization": f"Bearer {token}",
+        "Accept": "application/vnd.github+json",
+        "X-GitHub-Api-Version": "2022-11-28",
+        "User-Agent": "TheGoldenClean-DevConsole",
+    }
+    if data is not None:
+        headers["Content-Type"] = "application/json"
+    request = urllib.request.Request(url, data=data, headers=headers, method=method)
+    try:
+        with urllib.request.urlopen(request, timeout=90) as response:
+            raw = response.read().decode("utf-8", errors="replace")
+            status = response.status
+    except urllib.error.HTTPError as exc:
+        detail = exc.read().decode("utf-8", errors="replace")[:300]
+        raise RuntimeError(f"HTTP {exc.code} sur {method} {url} : {detail}") from None
+    except Exception as exc:
+        raise RuntimeError(f"Appel GitHub impossible : {type(exc).__name__}") from None
+    if status not in (200, 201):
+        raise RuntimeError(f"Réponse GitHub inattendue : HTTP {status}.")
+    return json.loads(raw) if raw else {}
+
+
+def _dev_create_release(repo_id: str, repo_slug: str, token: str, payload: dict) -> dict:
+    """ID de dépôt d'abord (évite le 301 non suivi des POST /repos/...)."""
+    urls = (
+        f"https://api.github.com/repositories/{repo_id}/releases",
+        f"https://api.github.com/repos/{repo_slug}/releases",
+    )
+    last: Exception | None = None
+    for url in urls:
+        try:
+            return _dev_http_json("POST", url, token, payload)
+        except Exception as exc:
+            last = exc
+            log(f"Console dev : création release impossible via {url.split('/')[3]} ({exc}).")
+    raise last if last is not None else RuntimeError("Création release impossible.")
+
+
+def _dev_parse_progress(line: str, kind: str) -> int | None:
+    """Extrait un pourcentage réellement présent dans la sortie du build."""
+    match = re.search(r"\b(\d{1,3})\s*%", line)
+    if match:
+        return max(1, min(100, int(match.group(1))))
+    match = re.search(r"\[(\d)/3\]", line)
+    if match:
+        return {1: 5, 2: 25, 3: 55}.get(int(match.group(1)), 5)
+    low = line.lower()
+    if "pip install" in low:
+        return 10
+    if "building collect" in low or "analyse" in low or "gradle" in low:
+        return 70
+    if "building exe" in low:
+        return 85
+    if "termine" in low or "built to" in low or "apk pret" in low:
+        return 95
+    return None
+
+
+def _dev_upload_asset(url: str, token: str, asset: Path, progress) -> dict:
+    """Upload binaire par blocs : pourcentage calculé sur les octets envoyés."""
+    parts = urllib.parse.urlsplit(url)
+    target = parts.path + (f"?{parts.query}" if parts.query else "")
+    total = asset.stat().st_size
+    connection = http.client.HTTPSConnection(parts.netloc, timeout=120)
+    try:
+        connection.putrequest("POST", target, skip_accept_encoding=True)
+        for key, value in (
+            ("Authorization", f"Bearer {token}"),
+            ("Accept", "application/vnd.github+json"),
+            ("X-GitHub-Api-Version", "2022-11-28"),
+            ("User-Agent", "TheGoldenClean-DevConsole"),
+            ("Content-Type", "application/octet-stream"),
+            ("Content-Length", str(total)),
+        ):
+            connection.putheader(key, value)
+        connection.endheaders()
+        sent = 0
+        with asset.open("rb") as handle:
+            while True:
+                chunk = handle.read(256 * 1024)
+                if not chunk:
+                    break
+                connection.send(chunk)
+                sent += len(chunk)
+                progress(max(1, min(99, int(sent * 100 / max(1, total)))))
+        response = connection.getresponse()
+        raw = response.read().decode("utf-8", errors="replace")
+        if response.status not in (200, 201):
+            raise RuntimeError(f"HTTP {response.status} lors de l'upload : {raw[:300]}")
+    finally:
+        connection.close()
+    return json.loads(raw) if raw else {}
+
+
 class TheGoldenCleanApp(ctk.CTk):
     def __init__(self) -> None:
         super().__init__()
@@ -156,7 +459,12 @@ class TheGoldenCleanApp(ctk.CTk):
         log(f"Démarrage The Golden Clean v{VERSION}")
         version_history.record_current_version(VERSION)
 
-        # Palette persistée (Or / Clair ou Or / Sombre) appliquée avant tout widget.
+        # Palette persistée (Or / Clair, Or / Sombre, Bleu Nuit) appliquée
+        # avant tout widget. Les drapeaux de rendu doivent être posés avant
+        # apply_theme() : faible encre aplatit la palette choisie.
+        self.low_ink = settings.get_low_ink()
+        modernui.set_low_ink(self.low_ink)
+        desktop_widgets.set_low_ink(self.low_ink)
         theme.apply_theme()
         try:
             ctk.set_default_color_theme("gold")  # contrôles CTk génériques
@@ -205,6 +513,16 @@ class TheGoldenCleanApp(ctk.CTk):
         self.performance_var = ctk.BooleanVar(value=self.performance_mode)
         modernui.set_performance_mode(self.performance_mode)
         desktop_widgets.set_performance_mode(self.performance_mode)
+        # Faible encre : simple bascule visuelle, jamais de désactivation du
+        # nettoyage ni du monitoring. Variable conservée pour l'interface.
+        self.low_ink_var = ctk.BooleanVar(value=self.low_ink)
+        self._log_filter_timer: str | None = None
+        # Console DEV : état conservé à travers les reconstructions de thème.
+        self.dev_watch_state: dict[str, dict[str, tuple[int, int]]] = {}
+        self.dev_changes: list[dict] = []
+        self.dev_watch_timer: str | None = None
+        self.dev_busy = False
+        self.dev_release_links: dict[str, dict[str, str]] = {}
         self._pending_theme_rebuild = False
         self.assistant_window: ctk.CTkToplevel | None = None
         self.guide_waiting_result = False
@@ -263,6 +581,12 @@ class TheGoldenCleanApp(ctk.CTk):
             pass
 
     def _on_close(self) -> None:
+        if self.dev_watch_timer:
+            try:
+                self.after_cancel(self.dev_watch_timer)
+            except Exception:
+                pass
+            self.dev_watch_timer = None
         if self.assistant_window is not None:
             try:
                 self.assistant_window.destroy()
@@ -327,6 +651,12 @@ class TheGoldenCleanApp(ctk.CTk):
             # Garde identique à celle du sélecteur : jamais pendant un nettoyage/scan.
             self._pending_theme_rebuild = True
             return
+        if self._log_filter_timer:
+            try:
+                self.after_cancel(self._log_filter_timer)
+            except Exception:
+                pass
+            self._log_filter_timer = None
         # Ne détruire que la coquille : les Toplevel (widgets bureau) sont aussi
         # des enfants de la racine Tk et doivent être restaurés séparément.
         for name in ("sidebar", "content_root"):
@@ -355,7 +685,10 @@ class TheGoldenCleanApp(ctk.CTk):
                 self._guide_render()  # palette également rafraîchie dans l'assistant
             except Exception:
                 pass
-        log(f"Interface reconstruite — apparence {theme.current_mode()}.")
+        log(
+            f"Interface reconstruite — apparence {theme.current_mode()}, "
+            f"faible encre {'activée' if self.low_ink else 'désactivée'}."
+        )
 
     # ==================================================================
     # Coquille
@@ -488,6 +821,7 @@ class TheGoldenCleanApp(ctk.CTk):
             ("statistics", self._build_statistics),
             ("log", self._build_log),
             ("about", self._build_about),
+            ("dev", self._build_dev),
         ):
             view = ctk.CTkFrame(holder, fg_color="transparent")
             view.grid(row=0, column=0, sticky="nsew")
@@ -509,6 +843,7 @@ class TheGoldenCleanApp(ctk.CTk):
             "statistics": "Statistiques · 30 jours",
             "log": "Journal des opérations",
             "about": "Signature",
+            "dev": "Console dev · suivi & publication",
         }
         self.header_title.configure(text=titles.get(key, key))
         for name, button in self.nav_buttons.items():
@@ -520,6 +855,7 @@ class TheGoldenCleanApp(ctk.CTk):
             self._refresh_processes()
         elif key == "cleaning":
             self._populate_tasks()
+            self._refresh_profiles()
             if self._alive(getattr(self, "freed_chart", None)):
                 self.freed_chart.refresh()
         elif key == "startup":
@@ -534,6 +870,8 @@ class TheGoldenCleanApp(ctk.CTk):
             self._refresh_history()
         elif key == "statistics":
             self._refresh_statistics()
+        elif key == "dev":
+            self._dev_on_show()
 
     # ==================================================================
     # Monitoring
@@ -680,6 +1018,116 @@ class TheGoldenCleanApp(ctk.CTk):
                 text=("RENDU PERFORMANCE : ON  (clic = OFF)"
                       if self.performance_mode else "RENDU PERFORMANCE : OFF  (clic = ON)")
             )
+
+    def _toggle_low_ink(self) -> None:
+        """Rendu plat : réversible, compatible avec les 3 thèmes et performance.
+
+        Refusé pendant un nettoyage/une analyse, exactement comme un changement
+        de thème. Le nettoyage et le monitoring restent toujours actifs.
+        """
+        enabled = not self.low_ink
+        if self.cleaning_running or self.duplicate_scanning:
+            messagebox.showinfo(
+                "Faible encre",
+                "Nettoyage ou analyse en cours : change le rendu une fois l'opération terminée.",
+            )
+            self.low_ink_var.set(self.low_ink)
+            self._refresh_low_ink_ui()
+            return
+        self.low_ink = settings.set_low_ink(enabled)
+        self.low_ink_var.set(self.low_ink)
+        modernui.set_low_ink(self.low_ink)
+        desktop_widgets.set_low_ink(self.low_ink)
+        theme.apply_theme()  # notifie les listeners -> reconstruction différée
+        self._refresh_low_ink_ui()
+        log(f"Mode faible encre : {'activé' if self.low_ink else 'désactivé'}")
+
+    def _refresh_low_ink_ui(self) -> None:
+        button = getattr(self, "low_ink_button", None)
+        if self._alive(button):
+            button.configure(
+                text=("FAIBLE ENCRE : ON  (clic = OFF)"
+                      if self.low_ink else "FAIBLE ENCRE : OFF  (clic = ON)"),
+                fg_color=COLORS["accent"] if self.low_ink else COLORS["panel_light"],
+                text_color=COLORS["bg"] if self.low_ink else COLORS["text"],
+            )
+
+    def _export_preferences(self) -> None:
+        """Exporte uniquement les préférences utilisateur (jamais le journal)."""
+        target = filedialog.asksaveasfilename(
+            parent=self,
+            title="Exporter les préférences",
+            defaultextension=".json",
+            initialfile="the_golden_clean_preferences.json",
+            filetypes=(("Fichiers JSON", "*.json"), ("Tous les fichiers", "*.*")),
+        )
+        if not target:
+            return
+        try:
+            result = preferences_io.export_preferences(target)
+            names = ", ".join(result["files"]) or "aucun fichier"
+            messagebox.showinfo(
+                "Export préférences",
+                f"Export terminé : {names}.\n\n{target}\n\n"
+                "Journal, backups, historique et secrets exclus.",
+                parent=self,
+            )
+        except Exception as exc:
+            log(f"Export préférences échoué : {exc}", "WARNING")
+            messagebox.showerror("Export", f"Impossible d'exporter : {exc}", parent=self)
+
+    def _import_preferences(self) -> None:
+        """Import validé, sauvegarde préalable et confirmation explicite."""
+        source = filedialog.askopenfilename(
+            parent=self,
+            title="Importer les préférences",
+            defaultextension=".json",
+            filetypes=(("Fichiers JSON", "*.json"), ("Tous les fichiers", "*.*")),
+        )
+        if not source:
+            return
+        try:
+            summary = preferences_io.describe_export(source)
+        except ValueError as exc:
+            log(f"Import préférences refusé : {exc}", "WARNING")
+            messagebox.showerror("Import", f"Fichier invalide :\n{exc}", parent=self)
+            return
+        files = ", ".join(summary["files"])
+        if not messagebox.askyesno(
+            "Importer les préférences",
+            f"Fichier : {source}\n\nFichiers concernés : {files}\n\n"
+            "Les fichiers actuels seront copiés dans "
+            "%APPDATA%\\The Golden Clean\\backups avant écrasement.\n"
+            "Les clés inconnues sont conservées.\n\nConfirmer l'import ?",
+            parent=self,
+        ):
+            log("Import préférences annulé par l'utilisateur.")
+            return
+        try:
+            result = preferences_io.import_preferences(source)
+        except Exception as exc:
+            log(f"Import préférences échoué : {exc}", "WARNING")
+            messagebox.showerror("Import", f"Import impossible :\n{exc}", parent=self)
+            return
+        # Resynchronise l'état mémoire avec les fichiers importés.
+        self.preferences = settings.load()
+        self.auto_clean_var.set(bool(self.preferences.get("auto_clean", False)))
+        self.low_ink = settings.get_low_ink()
+        self.low_ink_var.set(self.low_ink)
+        self.performance_mode = settings.get_performance_mode()
+        self.performance_var.set(self.performance_mode)
+        modernui.set_low_ink(self.low_ink)
+        modernui.set_performance_mode(self.performance_mode)
+        desktop_widgets.set_low_ink(self.low_ink)
+        desktop_widgets.set_performance_mode(self.performance_mode)
+        theme.apply_theme()  # reconstruction différée avec les mêmes gardes
+        messagebox.showinfo(
+            "Import préférences",
+            f"Import réussi : {', '.join(result['files'])}.\n"
+            f"Sauvegarde : {result['backup_dir']}\n\n"
+            "Redémarre l'application pour recharger tous les widgets bureau.",
+            parent=self,
+        )
 
     def _poll(self) -> None:
         """Lit le snapshot du thread de monitoring (jamais de calcul lourd ici)."""
@@ -1066,6 +1514,47 @@ class TheGoldenCleanApp(ctk.CTk):
             fg_color=COLORS["panel_light"], hover_color=COLORS["border"],
             command=self._estimate_sizes,
         ).pack(fill="x", padx=16, pady=(4, 6))
+
+        # Profils : seulement une sélection enregistrée, jamais un lancement.
+        profile_card = ctk.CTkFrame(
+            right, fg_color=COLORS["panel_light"], corner_radius=10,
+            border_width=1, border_color=COLORS["border"],
+        )
+        profile_card.pack(fill="x", padx=16, pady=(4, 6))
+        ctk.CTkLabel(
+            profile_card, text="PROFILS DE NETTOYAGE", font=FONT_H3,
+            text_color=COLORS["text"],
+        ).pack(anchor="w", padx=10, pady=(8, 4))
+        name_row = ctk.CTkFrame(profile_card, fg_color="transparent")
+        name_row.pack(fill="x", padx=10, pady=(0, 4))
+        self.profile_name_var = ctk.StringVar(value="")
+        ctk.CTkEntry(
+            name_row, textvariable=self.profile_name_var, height=32, font=FONT_SMALL,
+            placeholder_text="Nom du profil",
+        ).pack(side="left", fill="x", expand=True, padx=(0, 6))
+        ctk.CTkButton(
+            name_row, text="ENREGISTRER", height=32, font=FONT_SMALL,
+            fg_color=COLORS["accent"], hover_color=tint(COLORS["accent"], 0.8),
+            text_color=COLORS["bg"], command=self._save_profile_from_ui,
+        ).pack(side="right")
+        choice_row = ctk.CTkFrame(profile_card, fg_color="transparent")
+        choice_row.pack(fill="x", padx=10, pady=(0, 8))
+        self.profile_choice = ctk.StringVar(value="")
+        self.profile_combo = ctk.CTkComboBox(
+            choice_row, variable=self.profile_choice, values=["(aucun profil)"],
+            state="readonly", height=32, font=FONT_SMALL,
+        )
+        self.profile_combo.pack(side="left", fill="x", expand=True, padx=(0, 6))
+        ctk.CTkButton(
+            choice_row, text="APPLIQUER", height=32, width=88, font=FONT_SMALL,
+            fg_color=COLORS["panel"], border_width=1, border_color=COLORS["border"],
+            text_color=COLORS["accent"], command=self._apply_selected_profile,
+        ).pack(side="left", padx=(0, 6))
+        ctk.CTkButton(
+            choice_row, text="SUPPRIMER", height=32, width=88, font=FONT_SMALL,
+            fg_color=COLORS["panel"], border_width=1, border_color=COLORS["border"],
+            text_color=COLORS["danger"], command=self._delete_selected_profile,
+        ).pack(side="right")
         self.freed_chart = FreedChart(right, height=96)
         self.freed_chart.pack(fill="x", padx=16, pady=(2, 8))
         self.freed_chart.refresh()
@@ -1085,6 +1574,7 @@ class TheGoldenCleanApp(ctk.CTk):
         self.result_box.insert("1.0", "Les résultats apparaîtront ici.\n")
         self.result_box.configure(state="disabled")
         self._populate_tasks()
+        self._refresh_profiles()
 
     def _populate_tasks(self) -> None:
         for child in list(self.task_list.winfo_children()):
@@ -1132,6 +1622,90 @@ class TheGoldenCleanApp(ctk.CTk):
             self.cleaning_vars[task.id].set(
                 False if none else (task.enabled_by_default if default_only else True)
             )
+
+    # ------------------------------------------------------------------
+    # Profils personnalisés : sélection uniquement, jamais d'exécution auto.
+    # ------------------------------------------------------------------
+    def _refresh_profiles(self) -> None:
+        combo = getattr(self, "profile_combo", None)
+        if not self._alive(combo):
+            return
+        names = [str(item["name"]) for item in clean_profiles.list_profiles()]
+        current = str(self.profile_choice.get() or "")
+        combo.configure(values=names or ["(aucun profil)"])
+        if current in names:
+            combo.set(current)
+        else:
+            combo.set(names[0] if names else "(aucun profil)")
+
+    def _selected_task_ids(self) -> list[str]:
+        return [
+            task.id for task in cleaner.get_tasks()
+            if self.cleaning_vars.get(task.id) is not None
+            and self.cleaning_vars[task.id].get()
+        ]
+
+    def _save_profile_from_ui(self) -> None:
+        name = str(self.profile_name_var.get() or "").strip()
+        task_ids = self._selected_task_ids()
+        if not task_ids:
+            messagebox.showinfo(
+                "Profil", "Coche au moins une tâche avant d'enregistrer un profil.",
+                parent=self,
+            )
+            return
+        try:
+            clean_profiles.save_profile(name, task_ids)
+        except ValueError as exc:
+            messagebox.showerror("Profil", str(exc), parent=self)
+            return
+        self._refresh_profiles()
+        self.profile_combo.set(name)
+        self.clean_status.configure(
+            text=f"PROFIL « {name} » ENREGISTRÉ — {len(task_ids)} tâche(s)."
+        )
+        messagebox.showinfo(
+            "Profil",
+            f"Profil « {name} » enregistré ({len(task_ids)} tâche(s)).\n"
+            "Aucun nettoyage n'a été lancé.",
+            parent=self,
+        )
+
+    def _apply_selected_profile(self) -> None:
+        if self.cleaning_running:
+            messagebox.showinfo("Occupé", "Nettoyage déjà en cours.", parent=self)
+            return
+        name = str(self.profile_choice.get() or "").strip()
+        profile = clean_profiles.get_profile(name)
+        if profile is None:
+            messagebox.showinfo("Profil", "Sélectionne un profil enregistré.", parent=self)
+            return
+        task_ids = set(profile["task_ids"])
+        for task in cleaner.get_tasks():
+            self.cleaning_vars[task.id].set(task.id in task_ids)
+        self.clean_status.configure(
+            text=(
+                f"PROFIL « {profile['name']} » APPLIQUÉ — {len(task_ids)} tâche(s) "
+                "sélectionnée(s). Confirme pour nettoyer."
+            )
+        )
+        log(f"Profil appliqué : {profile['name']} ({len(task_ids)} tâches) — aucun nettoyage lancé.")
+
+    def _delete_selected_profile(self) -> None:
+        name = str(self.profile_choice.get() or "").strip()
+        if not name or not clean_profiles.get_profile(name):
+            messagebox.showinfo("Profil", "Sélectionne un profil enregistré.", parent=self)
+            return
+        if not messagebox.askyesno(
+            "Supprimer un profil",
+            f"Supprimer définitivement le profil « {name} » ?\n\n"
+            "Cette action est irréversible. Aucun nettoyage ne sera lancé.",
+            parent=self,
+        ):
+            return
+        clean_profiles.delete_profile(name)
+        self._refresh_profiles()
+        log(f"Profil supprimé depuis l'interface : {name}")
 
     def _performance_mode(self) -> None:
         """Un clic : libère la RAM, vide le cache DNS et les caches sûrs."""
@@ -2766,9 +3340,9 @@ class TheGoldenCleanApp(ctk.CTk):
 
     def _build_log(self, parent: ctk.CTkFrame) -> None:
         parent.grid_columnconfigure(0, weight=1)
-        parent.grid_rowconfigure(1, weight=1)
+        parent.grid_rowconfigure(2, weight=1)
         toolbar = ctk.CTkFrame(parent, fg_color="transparent")
-        toolbar.grid(row=0, column=0, sticky="ew", pady=(0, 10))
+        toolbar.grid(row=0, column=0, sticky="ew", pady=(0, 6))
         ctk.CTkButton(
             toolbar, text="ACTUALISER", height=32, font=FONT_SMALL,
             fg_color=COLORS["panel_light"], command=self._refresh_log,
@@ -2778,16 +3352,119 @@ class TheGoldenCleanApp(ctk.CTk):
             fg_color=COLORS["panel_light"],
             command=lambda: utils.open_in_explorer(config.APP_DATA),
         ).pack(side="left")
+        self.log_count_label = ctk.CTkLabel(
+            toolbar, text="", font=FONT_SMALL, text_color=COLORS["text_muted"], anchor="e"
+        )
+        self.log_count_label.pack(side="right")
+
+        filters = ctk.CTkFrame(parent, fg_color="transparent")
+        filters.grid(row=1, column=0, sticky="ew", pady=(0, 10))
+        self.log_search_var = ctk.StringVar(value="")
+        search = ctk.CTkEntry(
+            filters, textvariable=self.log_search_var, height=32, width=270,
+            font=FONT_SMALL, placeholder_text="Rechercher dans le journal…",
+        )
+        search.pack(side="left", padx=(0, 6))
+        search.bind("<KeyRelease>", self._on_log_filter_change)
+        self.log_start_var = ctk.StringVar(value="")
+        start = ctk.CTkEntry(
+            filters, textvariable=self.log_start_var, height=32, width=140,
+            font=FONT_SMALL, placeholder_text="DU (AAAA-MM-JJ)",
+        )
+        start.pack(side="left", padx=(0, 6))
+        start.bind("<KeyRelease>", self._on_log_filter_change)
+        self.log_end_var = ctk.StringVar(value="")
+        end = ctk.CTkEntry(
+            filters, textvariable=self.log_end_var, height=32, width=140,
+            font=FONT_SMALL, placeholder_text="AU (AAAA-MM-JJ)",
+        )
+        end.pack(side="left", padx=(0, 6))
+        end.bind("<KeyRelease>", self._on_log_filter_change)
+        self.log_category_var = ctk.StringVar(value="TOUTES")
+        self.log_category_combo = ctk.CTkComboBox(
+            filters, variable=self.log_category_var, values=["TOUTES"],
+            state="readonly", height=32, width=130, font=FONT_SMALL,
+            command=self._on_log_filter_change,
+        )
+        self.log_category_combo.pack(side="left", padx=(0, 6))
+        ctk.CTkButton(
+            filters, text="TOUT AFFICHER", height=32, font=FONT_SMALL,
+            fg_color=COLORS["panel_light"], border_width=1,
+            border_color=COLORS["border"], text_color=COLORS["text"],
+            command=self._clear_log_filters,
+        ).pack(side="right")
         self.log_box = ctk.CTkTextbox(
             parent, font=FONT_MONO, fg_color=COLORS["bg"], text_color=COLORS["text_muted"]
         )
-        self.log_box.grid(row=1, column=0, sticky="nsew")
+        self.log_box.grid(row=2, column=0, sticky="nsew")
+
+    def _on_log_filter_change(self, *_args) -> None:
+        """Debounce aligné sur le mode performance (jamais de calcul lourd par frappe)."""
+        if self._log_filter_timer:
+            try:
+                self.after_cancel(self._log_filter_timer)
+            except Exception:
+                pass
+        self._log_filter_timer = self.after(
+            self._search_debounce_ms(), self._refresh_log
+        )
+
+    def _clear_log_filters(self) -> None:
+        self.log_search_var.set("")
+        self.log_start_var.set("")
+        self.log_end_var.set("")
+        self.log_category_var.set("TOUTES")
+        self._refresh_log()
 
     def _refresh_log(self) -> None:
-        self.log_box.configure(state="normal")
-        self.log_box.delete("1.0", "end")
-        self.log_box.insert("1.0", utils.read_log())
-        self.log_box.configure(state="disabled")
+        box = getattr(self, "log_box", None)
+        if not self._alive(box):
+            return
+        self._log_filter_timer = None
+        if config.LOG_FILE.exists():
+            try:
+                source = config.LOG_FILE.read_text(encoding="utf-8", errors="replace")
+            except Exception as exc:
+                source = ""
+                log(f"Lecture journal impossible : {exc}", "WARNING")
+        else:
+            source = ""
+        # Catégories/actions réellement présentes dans le journal, jamais inventées.
+        _all, total, actions = filter_log_lines(source)
+        values = ["TOUTES"] + actions
+        combo = getattr(self, "log_category_combo", None)
+        if self._alive(combo):
+            combo.configure(values=values)
+            if self.log_category_var.get() not in values:
+                self.log_category_var.set("TOUTES")
+        category = self.log_category_var.get()
+        lines, total, _actions = filter_log_lines(
+            source,
+            self.log_search_var.get(),
+            self.log_start_var.get(),
+            self.log_end_var.get(),
+            category,
+        )
+        note = ""
+        if self.log_start_var.get().strip() and not _valid_log_date(self.log_start_var.get()):
+            note += " (date 'DU' ignorée)"
+        if self.log_end_var.get().strip() and not _valid_log_date(self.log_end_var.get()):
+            note += " (date 'AU' ignorée)"
+        self.log_count_label.configure(
+            text=f"{len(lines)} résultat(s) sur {total} ligne(s){note}"
+        )
+        box.configure(state="normal")
+        box.delete("1.0", "end")
+        if lines:
+            # Lignes affichées telles quelles, sans réécriture ni troncature.
+            box.insert("1.0", "\n".join(lines))
+        else:
+            box.insert(
+                "1.0",
+                "Aucune ligne ne correspond aux filtres.\n"
+                "Modifie la recherche, les dates ou la catégorie puis clique sur ACTUALISER.",
+            )
+        box.configure(state="disabled")
 
     def _build_about(self, parent: ctk.CTkFrame) -> None:
         parent.grid_columnconfigure(0, weight=1)
@@ -2834,6 +3511,7 @@ class TheGoldenCleanApp(ctk.CTk):
             "Historique réel de l'espace libéré + statistiques 30 jours",
             "Or / Clair, Or / Sombre et Bleu Nuit au choix",
             "Assistant guidé et mode performance (rendu uniquement)",
+            "Profils de nettoyage, faible encre et import/export des réglages",
             "Windows 10 / 11  ·  moteur de monitoring séparé",
         ):
             ctk.CTkLabel(
@@ -2860,6 +3538,50 @@ class TheGoldenCleanApp(ctk.CTk):
             card,
             text="Choix enregistré dans settings.json — conservé au prochain démarrage.",
             font=FONT_SMALL, text_color=COLORS["text_muted"],
+        ).pack(pady=(0, 12))
+
+        ctk.CTkLabel(
+            card, text="RENDU", font=FONT_H2, text_color=COLORS["text"]
+        ).pack(pady=(10, 6))
+        self.low_ink_button = ctk.CTkButton(
+            card, text="FAIBLE ENCRE", height=36, width=260, font=FONT_BODY,
+            corner_radius=10, command=self._toggle_low_ink,
+        )
+        self.low_ink_button.pack(pady=(0, 4))
+        self._refresh_low_ink_ui()
+        ctk.CTkLabel(
+            card,
+            text="Unis, pas de dégradés ni de halos. Compatible avec les 3 thèmes "
+                 "et le mode performance — nettoyage et monitoring inchangés.",
+            font=FONT_SMALL, text_color=COLORS["text_muted"],
+            justify="left", anchor="w",
+        ).pack(pady=(0, 12))
+
+        ctk.CTkLabel(
+            card, text="PRÉFÉRENCES", font=FONT_H2, text_color=COLORS["text"]
+        ).pack(pady=(10, 6))
+        preferences_row = ctk.CTkFrame(card, fg_color="transparent")
+        preferences_row.pack(pady=(0, 4))
+        ctk.CTkButton(
+            preferences_row, text="EXPORTER LES RÉGLAGES", height=36, width=200,
+            font=FONT_SMALL, corner_radius=10,
+            fg_color=COLORS["panel_light"], border_width=1,
+            border_color=COLORS["border"], text_color=COLORS["text"],
+            command=self._export_preferences,
+        ).pack(side="left", padx=(0, 8))
+        ctk.CTkButton(
+            preferences_row, text="IMPORTER LES RÉGLAGES", height=36, width=200,
+            font=FONT_SMALL, corner_radius=10,
+            fg_color=COLORS["panel_light"], border_width=1,
+            border_color=COLORS["border"], text_color=COLORS["text"],
+            command=self._import_preferences,
+        ).pack(side="left")
+        ctk.CTkLabel(
+            card,
+            text="Export : préférences, profils, applications protégées et widgets. "
+                 "Journal, backups et secrets exclus. Import avec sauvegarde et confirmation.",
+            font=FONT_SMALL, text_color=COLORS["text_muted"],
+            justify="left", anchor="w",
         ).pack(pady=(0, 12))
 
         ctk.CTkLabel(
@@ -2895,6 +3617,596 @@ class TheGoldenCleanApp(ctk.CTk):
             card, text="FLUIDE. PROPRE. SÉCURISÉ.  —  YOUSSEF",
             font=("Cascadia Mono", 11), text_color=COLORS["accent"],
         ).pack(pady=(16, 24))
+
+    # ==================================================================
+    # Console DEV (onglet 11) — suivi local, versions, builds, publication.
+    # Tout est déclenché par un clic ; le PAT reste en mémoire, jamais logué.
+    # ==================================================================
+    def _dev_on_show(self) -> None:
+        self._dev_refresh_versions()
+        self._dev_render_changes()
+        self._dev_refresh_git()
+        self._dev_refresh_links()
+        self._dev_start_watch()
+
+    def _dev_start_watch(self) -> None:
+        if self.dev_watch_timer is None and self._ui_ready and self.winfo_exists():
+            self.dev_watch_timer = self.after(2000, self._dev_watch_tick)
+
+    def _dev_watch_tick(self) -> None:
+        self.dev_watch_timer = None
+        if not self.winfo_exists():
+            return
+        for key, root in (("pc", DEV_PC_ROOT), ("android", DEV_FLUTTER_ROOT)):
+            try:
+                snapshot = _dev_scan_tree(root)
+            except Exception as exc:
+                log(f"Console dev : surveillance {key} impossible ({exc})", "WARNING")
+                continue
+            previous = self.dev_watch_state.get(key)
+            if previous is not None:
+                for relative, meta in snapshot.items():
+                    if relative not in previous:
+                        state = "NOUVEAU"
+                    elif previous[relative] != meta:
+                        state = "MODIFIÉ"
+                    else:
+                        continue
+                    stamp, size = meta
+                    self.dev_changes.append(
+                        {
+                            "etat": state,
+                            "projet": DEV_REPOS[key]["label"],
+                            "path": relative,
+                            "size": utils.format_size(size),
+                            "time": datetime.fromtimestamp(stamp / 1_000_000_000).strftime("%H:%M:%S"),
+                        }
+                    )
+            self.dev_watch_state[key] = snapshot
+        self.dev_changes = self.dev_changes[-60:]
+        self._dev_render_changes()
+        self.dev_watch_timer = self.after(2000, self._dev_watch_tick)
+
+    def _dev_render_changes(self) -> None:
+        listing = getattr(self, "dev_change_list", None)
+        if self._alive(listing):
+            listing.set_rows(list(self.dev_changes))
+        label = getattr(self, "dev_watch_count", None)
+        if self._alive(label):
+            indexed = sum(len(snapshot) for snapshot in self.dev_watch_state.values())
+            label.configure(
+                text=(
+                    f"{len(self.dev_changes)} modification(s) récente(s) · "
+                    f"{indexed} fichier(s) indexé(s) · lecture toutes les 2 s"
+                )
+            )
+
+    def _dev_refresh_git(self) -> None:
+        for key, attribute in (("pc", "dev_git_pc"), ("android", "dev_git_android")):
+            box = getattr(self, attribute, None)
+            if not self._alive(box):
+                continue
+            root = DEV_REPOS[key]["root"]
+            text = (
+                "$ git status --short\n"
+                + _dev_git_output(root, "status", "--short")
+                + "\n\n$ git diff --stat\n"
+                + _dev_git_output(root, "diff", "--stat")
+            )
+            box.configure(state="normal")
+            box.delete("1.0", "end")
+            box.insert("1.0", text)
+            box.configure(state="disabled")
+        log("Console dev : état git actualisé (lecture seule).")
+
+    def _dev_refresh_versions(self) -> None:
+        pc_config = DEV_PC_ROOT / "youssef_tuto14" / "config.py"
+        pc_installer = DEV_PC_ROOT / "installer.py"
+        android_config = DEV_FLUTTER_ROOT / "lib" / "config.dart"
+        android_pubspec = DEV_FLUTTER_ROOT / "pubspec.yaml"
+        pattern_py = r'(?m)^VERSION\s*=\s*"([^"]+)"'
+        pattern_init = r'(?m)^__version__\s*=\s*"([^"]+)"'
+        pattern_dart = r"static const String version\s*=\s*'([^']+)'"
+        pattern_pubspec = r"(?m)^version:\s*(\d+\.\d+\.\d+)"
+        pc_values = (
+            f"config.py  {_dev_read_version(pc_config, pattern_py)}"
+            f"    ·    installer.py  {_dev_read_version(pc_installer, pattern_py)}"
+        )
+        android_values = (
+            f"config.dart  {_dev_read_version(android_config, pattern_dart)}"
+            f"    ·    pubspec.yaml  {_dev_read_version(android_pubspec, pattern_pubspec)}"
+        )
+        label = getattr(self, "dev_pc_versions", None)
+        if self._alive(label):
+            label.configure(text=pc_values)
+        label = getattr(self, "dev_android_versions", None)
+        if self._alive(label):
+            label.configure(text=android_values)
+        if not str(self.dev_pc_next_var.get() or "").strip():
+            self.dev_pc_next_var.set(_dev_read_version(pc_config, pattern_py))
+        if not str(self.dev_android_next_var.get() or "").strip():
+            self.dev_android_next_var.set(_dev_read_version(android_config, pattern_dart))
+        for key, attribute in (("pc", "dev_artifact_pc"), ("android", "dev_artifact_android")):
+            target = getattr(self, attribute, None)
+            if self._alive(target):
+                size, digest = _dev_artifact_info(DEV_REPOS[key]["artifact"])
+                target.configure(
+                    text=(
+                        f"{DEV_REPOS[key]['artifact'].name} : "
+                        f"{utils.format_size(size)} · SHA-256 {digest[:16]}…"
+                        if size else "Artefact absent — lance d'abord le build."
+                    )
+                )
+
+    def _dev_refresh_links(self) -> None:
+        for key, labels in (
+            ("pc", ("dev_link_page_pc", "dev_link_direct_pc")),
+            ("android", ("dev_link_page_android", "dev_link_direct_android")),
+        ):
+            links = self.dev_release_links.get(key, {})
+            for attribute, field in zip(labels, ("page", "direct")):
+                widget = getattr(self, attribute, None)
+                if self._alive(widget):
+                    widget.configure(text=links.get(field) or "—")
+            button = getattr(self, f"dev_copy_{key}", None)
+            if self._alive(button):
+                button.configure(state="normal" if links.get("direct") else "disabled")
+
+    def _dev_set_progress(self, value: int | None, text: str) -> None:
+        bar = getattr(self, "dev_progress", None)
+        if self._alive(bar) and value is not None:
+            bar.set(max(0, min(100, int(value))) / 100.0)
+        label = getattr(self, "dev_status", None)
+        if self._alive(label):
+            prefix = f"{int(value)} % — " if value is not None else ""
+            label.configure(text=prefix + str(text)[:140])
+
+    def _dev_apply_versions(self) -> None:
+        if self.dev_busy:
+            messagebox.showinfo("Occupé", "Une opération console dev est déjà en cours.", parent=self)
+            return
+        pc_new = str(self.dev_pc_next_var.get() or "").strip()
+        android_new = str(self.dev_android_next_var.get() or "").strip()
+        if not _dev_semver_ok(pc_new) or not _dev_semver_ok(android_new):
+            messagebox.showerror(
+                "Versions",
+                "Utilise une version stable au format X.Y.Z (ex. 5.0.0).\n"
+                "Aucun suffixe bêta / rc n'est accepté.",
+                parent=self,
+            )
+            return
+        if not messagebox.askyesno(
+            "Appliquer les versions",
+            f"PC : {pc_new}\nAndroid : {android_new}\n\n"
+            "Les fichiers de version seront sauvegardés avant modification.\n"
+            "README.md n'est jamais modifié. Continuer ?",
+            parent=self,
+        ):
+            log("Console dev : application des versions annulée.")
+            return
+        pattern_py = r'(?m)^(VERSION\s*=\s*")[^"]+(")'
+        pattern_init = r'(?m)^(__version__\s*=\s*")[^"]+(")'
+        pattern_dart = r"(static const String version\s*=\s*')[^']+(')"
+        pattern_pubspec = r"(?m)^([ \t]*version:[ \t]*)\d+\.\d+\.\d+((\+\d+)?)"
+        plan = [
+            (DEV_PC_ROOT, "youssef_tuto14/config.py", pattern_py, pc_new),
+            (DEV_PC_ROOT, "youssef_tuto14/version.py", pattern_py, pc_new),
+            (DEV_PC_ROOT, "youssef_tuto14/__init__.py", pattern_init, pc_new),
+            (DEV_PC_ROOT, "installer.py", pattern_py, pc_new),
+            (DEV_FLUTTER_ROOT, "lib/config.dart", pattern_dart, android_new),
+            (DEV_FLUTTER_ROOT, "pubspec.yaml", pattern_pubspec, android_new),
+        ]
+        stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+        backup_root = config.BACKUP_DIR / "dev_console" / stamp
+        written: list[str] = []
+        try:
+            for root, relative, pattern, version in plan:
+                source = root / relative
+                if not source.is_file():
+                    raise RuntimeError(f"Fichier introuvable : {source}")
+                original = source.read_text(encoding="utf-8")
+                # group(1) = préfixe, group(2) = suffixe éventuel (+build).
+                replacement = lambda m, v=version: f"{m.group(1)}{v}{m.group(2)}"
+                updated, count = re.subn(pattern, replacement, original, count=1)
+                if count != 1:
+                    raise RuntimeError(f"Motif de version introuvable dans {relative}")
+                if updated == original:
+                    continue
+                backup = backup_root / root.name / relative
+                backup.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(source, backup)
+                temporary = Path(str(source) + ".devtmp")
+                temporary.write_text(updated, encoding="utf-8")
+                temporary.replace(source)
+                written.append(relative)
+        except Exception as exc:
+            log(f"Console dev : échec application versions ({exc})", "WARNING")
+            messagebox.showerror("Versions", f"Application impossible :\n{exc}", parent=self)
+            return
+        log(
+            f"Console dev : versions appliquées (PC {pc_new}, Android {android_new}) "
+            f"à {', '.join(written)} ; sauvegarde {backup_root}."
+        )
+        self._dev_refresh_versions()
+        messagebox.showinfo(
+            "Versions",
+            f"Versions appliquées : PC {pc_new}, Android {android_new}.\n"
+            f"{len(written)} fichier(s) modifié(s).\nSauvegarde : {backup_root}\n\n"
+            "Redémarre l'application pour afficher la nouvelle version PC.",
+            parent=self,
+        )
+
+    def _dev_build(self, kind: str) -> None:
+        if self.dev_busy:
+            messagebox.showinfo("Occupé", "Une opération console dev est déjà en cours.", parent=self)
+            return
+        spec = DEV_REPOS[kind]
+        if kind == "pc":
+            command = '"build.bat"'
+            use_shell = True
+        else:
+            flutter = Path(r"C:\Users\youssef\Desktop\flutter_windows_3.50.1-stable\flutter\bin\flutter.bat")
+            executable = str(flutter) if flutter.exists() else (shutil.which("flutter") or "flutter")
+            command = [executable, "build", "apk", "--release"]
+            use_shell = False
+        self.dev_busy = True
+        self._dev_set_progress(1, f"BUILD {spec['label']} : lancement…")
+        log(f"Console dev : build {spec['label']} lancé.")
+
+        def worker() -> None:
+            try:
+                process = subprocess.Popen(
+                    command, cwd=str(spec["root"]),
+                    stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                    text=True, bufsize=1, shell=use_shell,
+                    stdin=subprocess.DEVNULL,
+                )
+                if process.stdout is not None:
+                    for line in iter(process.stdout.readline, ""):
+                        text = line.rstrip()
+                        if text:
+                            percent = _dev_parse_progress(text, kind)
+                            self.after(0, lambda p=percent, t=text: self._dev_set_progress(p, t))
+                code = process.wait()
+                if code != 0:
+                    self.after(0, lambda: self._dev_build_failed(kind, f"code de sortie {code}"))
+                    return
+                size, digest = _dev_artifact_info(spec["artifact"])
+                self.after(0, lambda s=size, h=digest: self._dev_build_done(kind, s, h))
+            except Exception as exc:
+                self.after(0, lambda e=exc: self._dev_build_failed(kind, str(e)))
+
+        threading.Thread(target=worker, daemon=True, name=f"tgc-build-{kind}").start()
+
+    def _dev_build_done(self, kind: str, size: int, digest: str) -> None:
+        self.dev_busy = False
+        self._dev_set_progress(100, f"BUILD {DEV_REPOS[kind]['label']} terminé.")
+        self._dev_refresh_versions()
+        log(
+            f"Console dev : build {DEV_REPOS[kind]['label']} terminé — "
+            f"{utils.format_size(size)}, SHA-256 {digest}."
+        )
+        messagebox.showinfo(
+            "Build",
+            f"Build {DEV_REPOS[kind]['label']} terminé.\n"
+            f"Taille : {utils.format_size(size)}\nSHA-256 : {digest}",
+            parent=self,
+        )
+
+    def _dev_build_failed(self, kind: str, detail: str) -> None:
+        self.dev_busy = False
+        self._dev_set_progress(None, f"BUILD {DEV_REPOS[kind]['label']} échoué : {detail[:100]}")
+        log(f"Console dev : build {DEV_REPOS[kind]['label']} échoué ({detail}).", "WARNING")
+        messagebox.showerror("Build", f"Build {DEV_REPOS[kind]['label']} échoué :\n{detail}", parent=self)
+
+    def _dev_publish(self, kind: str) -> None:
+        if self.dev_busy:
+            messagebox.showinfo("Occupé", "Une opération console dev est déjà en cours.", parent=self)
+            return
+        spec = DEV_REPOS[kind]
+        artifact = spec["artifact"]
+        if not artifact.is_file():
+            messagebox.showerror(
+                "Publication", f"Artefact introuvable :\n{artifact}\nLance d'abord le build.",
+                parent=self,
+            )
+            return
+        version_var = self.dev_pc_next_var if kind == "pc" else self.dev_android_next_var
+        version = str(version_var.get() or "").strip()
+        if not _dev_semver_ok(version):
+            messagebox.showerror("Publication", "Version stable X.Y.Z invalide.", parent=self)
+            return
+        if not messagebox.askyesno(
+            f"Publier {spec['label']}",
+            f"Release STABLE v{version} — dépôt ID {spec['id']}.\n"
+            f"Fichier : {artifact.name} ({utils.format_size(artifact.stat().st_size)}).\n\n"
+            "prerelease=false, draft=false. Aucune bêta.\n"
+            "Le token GitHub n'est ni affiché ni enregistré.\n\n"
+            "Publier maintenant ?",
+            parent=self,
+        ):
+            log(f"Console dev : publication {spec['label']} annulée avant appel.")
+            return
+        self.dev_busy = True
+        self._dev_set_progress(1, f"Publication {spec['label']} : préparation…")
+
+        def worker() -> None:
+            try:
+                token = _dev_github_token()
+                payload = {
+                    "tag_name": f"v{version}",
+                    "name": f"The Golden Clean {spec['label']} v{version}",
+                    "body": (
+                        f"Version stable {version} — The Golden Clean {spec['label']}.\n"
+                        "Aucune fonctionnalité système désactivée."
+                    ),
+                    "draft": False,
+                    "prerelease": False,
+                    "make_latest": "true",
+                }
+                release = _dev_create_release(spec["id"], spec["repo"], token, payload)
+                release_id = release.get("id")
+                if not release_id:
+                    raise RuntimeError("Réponse GitHub sans identifiant de release.")
+                name = urllib.parse.quote(artifact.name)
+                primary = (
+                    f"https://uploads.github.com/repositories/{spec['id']}/releases/"
+                    f"{release_id}/assets?name={name}"
+                )
+
+                def progress(value: int) -> None:
+                    self.after(
+                        0,
+                        lambda p=value: self._dev_set_progress(p, f"Upload {artifact.name}…"),
+                    )
+
+                try:
+                    uploaded = _dev_upload_asset(primary, token, artifact, progress)
+                except Exception as exc:
+                    detail = str(exc)
+                    if "404" not in detail and "301" not in detail:
+                        raise
+                    fallback = str(release.get("upload_url") or "")
+                    if "{?name,label}" in fallback:
+                        fallback = fallback.replace("{?name,label}", f"?name={name}")
+                    elif "?" not in fallback:
+                        fallback += f"?name={name}"
+                    if not fallback.startswith("http"):
+                        raise RuntimeError("Aucune URL d'upload valide renvoyée par GitHub.") from None
+                    uploaded = _dev_upload_asset(fallback, token, artifact, progress)
+                page = str(release.get("html_url") or f"https://github.com/{spec['repo']}/releases/latest")
+                direct = str(uploaded.get("browser_download_url") or "")
+                self.after(0, lambda: self._dev_publish_done(kind, page, direct))
+            except Exception as exc:
+                self.after(0, lambda e=exc: self._dev_publish_failed(kind, str(e)))
+
+        threading.Thread(target=worker, daemon=True, name=f"tgc-publish-{kind}").start()
+
+    def _dev_publish_done(self, kind: str, page: str, direct: str) -> None:
+        self.dev_busy = False
+        self.dev_release_links[kind] = {"page": page, "direct": direct}
+        self._dev_set_progress(100, f"Publication {DEV_REPOS[kind]['label']} terminée.")
+        self._dev_refresh_links()
+        log(f"Console dev : publication {DEV_REPOS[kind]['label']} réussie — {page} | {direct}")
+        messagebox.showinfo(
+            "Publication",
+            f"Release stable publiée.\n\nPage GitHub :\n{page}\n\nLien direct :\n{direct or '—'}",
+            parent=self,
+        )
+
+    def _dev_publish_failed(self, kind: str, detail: str) -> None:
+        self.dev_busy = False
+        self._dev_set_progress(None, f"Publication {DEV_REPOS[kind]['label']} échouée.")
+        log(f"Console dev : publication {DEV_REPOS[kind]['label']} échouée ({detail[:300]}).", "WARNING")
+        messagebox.showerror(
+            "Publication", f"Publication {DEV_REPOS[kind]['label']} impossible :\n{detail}", parent=self
+        )
+
+    def _dev_copy_link(self, kind: str) -> None:
+        direct = self.dev_release_links.get(kind, {}).get("direct", "")
+        if not direct:
+            return
+        self.clipboard_clear()
+        self.clipboard_append(direct)
+        log(f"Console dev : lien direct {DEV_REPOS[kind]['label']} copié.")
+
+    def _dev_open_github(self, kind: str) -> None:
+        url = f"https://github.com/{DEV_REPOS[kind]['repo']}/releases/latest"
+        webbrowser.open_new_tab(url)
+        log(f"Console dev : ouverture GitHub {DEV_REPOS[kind]['label']} — {url}")
+
+    def _build_dev(self, parent: ctk.CTkFrame) -> None:
+        parent.grid_columnconfigure(0, weight=1)
+        scroll = ctk.CTkScrollableFrame(parent, fg_color="transparent")
+        scroll.pack(fill="both", expand=True, padx=24, pady=12)
+        scroll.grid_columnconfigure(0, weight=1)
+
+        def card(title: str, description: str) -> ctk.CTkFrame:
+            frame = ctk.CTkFrame(
+                scroll, fg_color=COLORS["panel"], corner_radius=16,
+                border_width=1, border_color=COLORS["border"],
+            )
+            frame.pack(fill="x", pady=(0, 14))
+            frame.grid_columnconfigure(0, weight=1)
+            ctk.CTkLabel(
+                frame, text=title, font=FONT_H2, text_color=COLORS["text"]
+            ).grid(row=0, column=0, sticky="w", padx=18, pady=(14, 4))
+            ctk.CTkLabel(
+                frame, text=description, font=FONT_SMALL,
+                text_color=COLORS["text_muted"], justify="left", anchor="w",
+            ).grid(row=1, column=0, sticky="w", padx=18, pady=(0, 10))
+            return frame
+
+        # 1) Surveillance temps réel + git en lecture seule
+        watch = card(
+            "SURVEILLANCE EN TEMPS RÉEL",
+            "PC et Flutter : mtimes et tailles relus toutes les 2 s. "
+            "build, dist, .git, __pycache__, .dart_tool, .idea, *.spec et exécutables exclus.",
+        )
+        self.dev_watch_count = ctk.CTkLabel(
+            watch, text="", font=FONT_SMALL, text_color=COLORS["accent"], anchor="w"
+        )
+        self.dev_watch_count.grid(row=2, column=0, sticky="w", padx=18, pady=(0, 6))
+        self.dev_change_list = ModernList(
+            watch,
+            columns=[
+                {"key": "etat", "label": "ÉTAT", "width": 78, "font": FONT_SMALL},
+                {"key": "projet", "label": "PROJET", "width": 64, "font": FONT_SMALL},
+                {"key": "size", "label": "TAILLE", "width": 84, "font": FONT_SMALL},
+                {"key": "time", "label": "HEURE", "width": 68, "font": FONT_SMALL},
+                {"key": "path", "label": "CHEMIN (RELATIF AU PROJET)", "font": FONT_SMALL},
+            ],
+            row_height=28, height=170,
+        )
+        self.dev_change_list.grid(row=3, column=0, sticky="ew", padx=8, pady=(0, 10))
+        git_row = ctk.CTkFrame(watch, fg_color="transparent")
+        git_row.grid(row=4, column=0, sticky="ew", padx=12, pady=(0, 12))
+        git_row.grid_columnconfigure((0, 1), weight=1)
+        self.dev_git_pc = ctk.CTkTextbox(
+            git_row, height=110, font=FONT_MONO, fg_color=COLORS["bg"],
+            text_color=COLORS["text_muted"],
+        )
+        self.dev_git_pc.grid(row=0, column=0, sticky="ew", padx=(0, 6))
+        self.dev_git_android = ctk.CTkTextbox(
+            git_row, height=110, font=FONT_MONO, fg_color=COLORS["bg"],
+            text_color=COLORS["text_muted"],
+        )
+        self.dev_git_android.grid(row=0, column=1, sticky="ew", padx=(6, 0))
+        ctk.CTkButton(
+            watch, text="ACTUALISER GIT (LECTURE SEULE)", height=34, font=FONT_SMALL,
+            fg_color=COLORS["panel_light"], border_width=1,
+            border_color=COLORS["border"], text_color=COLORS["text"],
+            command=self._dev_refresh_git,
+        ).grid(row=5, column=0, sticky="w", padx=18, pady=(0, 14))
+
+        # 2) Versions
+        versions = card(
+            "VERSIONS",
+            "Versions lues dans les fichiers source. Proposition X.Y.Z stable uniquement "
+            "(pas de bêta). Sauvegarde avant écriture ; README.md jamais touché.",
+        )
+        self.dev_pc_versions = ctk.CTkLabel(
+            versions, text="", font=FONT_MONO, text_color=COLORS["text_muted"], anchor="w"
+        )
+        self.dev_pc_versions.grid(row=2, column=0, sticky="w", padx=18, pady=(0, 6))
+        self.dev_android_versions = ctk.CTkLabel(
+            versions, text="", font=FONT_MONO, text_color=COLORS["text_muted"], anchor="w"
+        )
+        self.dev_android_versions.grid(row=3, column=0, sticky="w", padx=18, pady=(0, 10))
+        version_row = ctk.CTkFrame(versions, fg_color="transparent")
+        version_row.grid(row=4, column=0, sticky="ew", padx=18, pady=(0, 10))
+        self.dev_pc_next_var = ctk.StringVar(value="")
+        self.dev_android_next_var = ctk.StringVar(value="")
+        ctk.CTkLabel(
+            version_row, text="PC", font=FONT_SMALL, text_color=COLORS["text_muted"]
+        ).pack(side="left")
+        ctk.CTkEntry(
+            version_row, textvariable=self.dev_pc_next_var, width=110, height=34,
+            font=FONT_SMALL, placeholder_text="5.0.0",
+        ).pack(side="left", padx=(6, 14))
+        ctk.CTkLabel(
+            version_row, text="ANDROID", font=FONT_SMALL, text_color=COLORS["text_muted"]
+        ).pack(side="left")
+        ctk.CTkEntry(
+            version_row, textvariable=self.dev_android_next_var, width=110, height=34,
+            font=FONT_SMALL, placeholder_text="3.9.0",
+        ).pack(side="left", padx=(6, 14))
+        ctk.CTkButton(
+            version_row, text="APPLIQUER", height=34, width=130, font=FONT_SMALL,
+            fg_color=COLORS["accent"], hover_color=tint(COLORS["accent"], 0.8),
+            text_color=COLORS["bg"], command=self._dev_apply_versions,
+        ).pack(side="left")
+
+        # 3) Préparation des releases
+        builds = card(
+            "PRÉPARER RELEASE",
+            "build.bat (PC) et flutter build apk --release (Android). "
+            "La barre affiche le pourcentage réellement lu dans la sortie des outils.",
+        )
+        build_row = ctk.CTkFrame(builds, fg_color="transparent")
+        build_row.grid(row=2, column=0, sticky="ew", padx=18, pady=(0, 10))
+        ctk.CTkButton(
+            build_row, text="BUILD PC", height=36, width=150, font=FONT_SMALL,
+            fg_color=COLORS["panel_light"], border_width=1,
+            border_color=COLORS["border"], text_color=COLORS["text"],
+            command=lambda: self._dev_build("pc"),
+        ).pack(side="left", padx=(0, 8))
+        ctk.CTkButton(
+            build_row, text="BUILD ANDROID (APK)", height=36, width=190, font=FONT_SMALL,
+            fg_color=COLORS["panel_light"], border_width=1,
+            border_color=COLORS["border"], text_color=COLORS["text"],
+            command=lambda: self._dev_build("android"),
+        ).pack(side="left")
+        self.dev_progress = ctk.CTkProgressBar(
+            builds, height=12, progress_color=COLORS["accent"], fg_color=COLORS["border"]
+        )
+        self.dev_progress.set(0)
+        self.dev_progress.grid(row=3, column=0, sticky="ew", padx=18, pady=(0, 6))
+        self.dev_status = ctk.CTkLabel(
+            builds, text=" prêt.", font=FONT_SMALL,
+            text_color=COLORS["text_muted"], anchor="w",
+        )
+        self.dev_status.grid(row=4, column=0, sticky="w", padx=18, pady=(0, 8))
+        self.dev_artifact_pc = ctk.CTkLabel(
+            builds, text="", font=FONT_SMALL, text_color=COLORS["text_muted"], anchor="w"
+        )
+        self.dev_artifact_pc.grid(row=5, column=0, sticky="w", padx=18, pady=(0, 4))
+        self.dev_artifact_android = ctk.CTkLabel(
+            builds, text="", font=FONT_SMALL, text_color=COLORS["text_muted"], anchor="w"
+        )
+        self.dev_artifact_android.grid(row=6, column=0, sticky="w", padx=18, pady=(0, 12))
+
+        # 4) Publication (confirmation explicite, stable uniquement)
+        publish = card(
+            "PUBLIER (STABLE UNIQUEMENT)",
+            "PAT récupéré uniquement via git credential fill, jamais affiché ni écrit. "
+            "Repositories ID : PC 1475274218 · Android 1475116472. "
+            "prerelease=false, draft=false.",
+        )
+        publish_row = ctk.CTkFrame(publish, fg_color="transparent")
+        publish_row.grid(row=2, column=0, sticky="ew", padx=18, pady=(0, 8))
+        for text, command, color in (
+            ("PUBLIER PC", lambda: self._dev_publish("pc"), COLORS["accent"]),
+            ("PUBLIER ANDROID", lambda: self._dev_publish("android"), COLORS["green"]),
+            ("GITHUB PC", lambda: self._dev_open_github("pc"), COLORS["info"]),
+            ("GITHUB ANDROID", lambda: self._dev_open_github("android"), COLORS["info"]),
+        ):
+            ctk.CTkButton(
+                publish_row, text=text, height=36, font=FONT_SMALL,
+                fg_color=COLORS["panel_light"], border_width=1,
+                border_color=COLORS["border"], text_color=color, command=command,
+            ).pack(side="left", padx=(0, 8))
+        for key, label in (("pc", "PC"), ("android", "ANDROID")):
+            row = publish.grid_size()[1]
+            ctk.CTkLabel(
+                publish, text=f"{label} — PAGE GITHUB", font=FONT_SMALL,
+                text_color=COLORS["text_muted"], anchor="w",
+            ).grid(row=row, column=0, sticky="w", padx=18, pady=(4, 0))
+            page = ctk.CTkLabel(
+                publish, text="—", font=FONT_SMALL,
+                text_color=COLORS["text"], anchor="w", wraplength=620,
+            )
+            page.grid(row=row + 1, column=0, sticky="w", padx=18)
+            setattr(self, f"dev_link_page_{key}", page)
+            direct = ctk.CTkLabel(
+                publish, text="—", font=FONT_SMALL,
+                text_color=COLORS["accent"], anchor="w", wraplength=620,
+            )
+            direct.grid(row=row + 2, column=0, sticky="w", padx=18)
+            setattr(self, f"dev_link_direct_{key}", direct)
+            copy_button = ctk.CTkButton(
+                publish, text=f"COPIER LIEN DIRECT {label}", height=34, width=210,
+                font=FONT_SMALL, fg_color=COLORS["panel_light"], border_width=1,
+                border_color=COLORS["border"], text_color=COLORS["text"],
+                state="disabled", command=lambda k=key: self._dev_copy_link(k),
+            )
+            copy_button.grid(row=row + 3, column=0, sticky="w", padx=18, pady=(0, 12))
+            setattr(self, f"dev_copy_{key}", copy_button)
+
+        self._dev_refresh_versions()
+        self._dev_render_changes()
+        self._dev_refresh_git()
+        self._dev_refresh_links()
 
     def _check_updates(self) -> None:
         """Vérification GitHub en arrière-plan (l'UI reste fluide)."""

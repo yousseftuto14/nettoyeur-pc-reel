@@ -6,7 +6,8 @@ l'ont importé partagent le même dictionnaire) et notifie les listeners.
 
 L'interface principale se reconstruit après notification : les canvas sont
 donc recréés avec la bonne palette, sans toucher à ``modernui.PAINT_PAUSED``
-ni au rafraîchissement périodique des jauges.
+ni au rafraîchissement périodique des jauges. Le mode faible encre aplatit
+la palette choisie sans toucher aux 3 palettes d'origine.
 """
 
 from __future__ import annotations
@@ -45,6 +46,28 @@ def current_mode() -> str:
     return settings.get_appearance()
 
 
+def is_low_ink() -> bool:
+    """Le rendu plat (faible encre) est-il persistant ?"""
+    return settings.get_low_ink()
+
+
+def palette_for(mode: str | None = None) -> dict:
+    """Copie de la palette demandée, aplatie si le mode faible encre est actif.
+
+    Les 3 palettes restent intactes : les fonds sont unifiés, les surfaces
+    n'ont plus de teinte intermédiaire et les couleurs de survol deviennent
+    identiques à la couleur de base. Aucun comportement applicatif n'est touché.
+    """
+    target = settings.normalize_appearance(mode if mode is not None else current_mode())
+    colors = dict(PALETTES[target])
+    if is_low_ink():
+        colors["panel"] = colors["bg"]
+        colors["panel_light"] = colors["bg"]
+        colors["accent_hover"] = colors["accent"]
+        colors["danger_hover"] = colors["danger"]
+    return colors
+
+
 def apply_theme(mode: str | None = None, persist: bool = False) -> str:
     """Applique un thème et retourne le mode normalisé.
 
@@ -57,7 +80,7 @@ def apply_theme(mode: str | None = None, persist: bool = False) -> str:
     ctk.set_appearance_mode(CTK_MODES[target])
     config.APPEARANCE = target
     config.COLORS.clear()
-    config.COLORS.update(PALETTES[target])
+    config.COLORS.update(palette_for(target))
     if persist:
         settings.set_appearance(target)
         log(f"Apparence : {target} enregistrée.")

@@ -16,6 +16,7 @@ DEFAULTS = {
     # "Light" (Or / Clair), "Dark" (Or / Sombre), "Night" (Bleu Nuit)
     "appearance": "Light",
     "performance_mode": False,  # rendu allégé uniquement, jamais le nettoyage
+    "low_ink": False,           # rendu plat sans dégradés/halos/transparences
 }
 
 APPEARANCE_MODES = ("Light", "Dark", "Night")
@@ -55,6 +56,20 @@ def set_performance_mode(enabled: bool) -> bool:
     value = bool(enabled)
     data = load()
     data["performance_mode"] = value
+    save(data)
+    return value
+
+
+def get_low_ink() -> bool:
+    """Mode faible encre (rendu plat) persistant."""
+    return bool(load().get("low_ink", False))
+
+
+def set_low_ink(enabled: bool) -> bool:
+    """Persiste le mode faible encre et retourne son nouvel état."""
+    value = bool(enabled)
+    data = load()
+    data["low_ink"] = value
     save(data)
     return value
 
