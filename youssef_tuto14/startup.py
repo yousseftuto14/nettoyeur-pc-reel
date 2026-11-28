@@ -67,11 +67,14 @@ def _load_state() -> dict:
 
 
 def _save_state(state: dict) -> None:
+    """Écriture atomique : jamais un état de démarrage à moitié écrit."""
     try:
         config.ensure_app_dirs()
-        config.STATE_FILE.write_text(
+        temporary = Path(str(config.STATE_FILE) + ".tmp")
+        temporary.write_text(
             json.dumps(state, indent=2, ensure_ascii=False), encoding="utf-8"
         )
+        temporary.replace(config.STATE_FILE)
     except Exception as exc:
         log(f"Écriture état démarrage : {exc}", "WARNING")
 

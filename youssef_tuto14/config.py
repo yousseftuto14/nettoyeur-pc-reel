@@ -11,11 +11,22 @@ from pathlib import Path
 
 APP_NAME = "The Golden Clean"
 APP_TAGLINE = "The Golden Clean"
-VERSION = "5.5.0"
+VERSION = "5.6.0"
 AUTHOR = "Youssef"
 
 # Dépôt GitHub hébergeant les Releases de la version PC.
 GITHUB_REPO = "yousseftuto14/the-golden-clean"
+
+# ---------------------------------------------------------------------------
+# Signature GPG des releases — valeurs PUBLIQUES uniquement (jamais de secret).
+# L'empreinte et l'URL sont affichées dans À propos et la Console Dev.
+# ---------------------------------------------------------------------------
+GPG_FINGERPRINT = "DE5E0B8823480D26ED4573B877432C7527C78345"
+GPG_KEY_UID = "The Golden Clean Release <releases@users.noreply.github.com>"
+GPG_PUBLIC_KEY_URL = (
+    "https://github.com/yousseftuto14/the-golden-clean/releases/download/"
+    "v5.6.0/TheGoldenClean-public-key.asc"
+)
 
 # ---------------------------------------------------------------------------
 # Dossiers de travail de l'application (dans %APPDATA%, jamais dans System32)
@@ -31,6 +42,9 @@ SETTINGS_FILE = APP_DATA / "settings.json"
 SETTINGS_HISTORY_FILE = APP_DATA / "settings_history.json"
 CLEAN_HISTORY_FILE = APP_DATA / "clean_history.json"
 PROFILES_FILE = APP_DATA / "profiles.json"
+UPDATE_DIR = APP_DATA / "updates"
+UPDATE_HISTORY_FILE = UPDATE_DIR / "history.json"
+GPG_SIGNING_HOME = APP_DATA / "gpg-signing"
 
 # Monitoring temps réel
 HISTORY_LENGTH = 48          # points par courbe (moins = plus fluide)
@@ -55,11 +69,17 @@ HEATMAP_MAX_DEPTH = 2        # profondeur maximum du calcul de tailles
 TREE_MAX_CHILDREN = 200      # entrées affichées par dossier de l'arborescence
 TREE_MAX_FILES = 5000        # fichiers maximum pour une taille à la demande
 
+# 5.6.0 — limites des mises à jour et du fond photo (aucune borne implicite)
+MAX_UPDATE_BYTES = 300 * 1024 * 1024   # taille maximale d'un installateur téléchargé
+MAX_PHOTO_BYTES = 12 * 1024 * 1024     # taille maximale d'une image de fond
+PHOTO_SUFFIXES = (".png", ".jpg", ".jpeg", ".bmp", ".gif", ".webp")
+UPDATE_HISTORY_LIMIT = 50             # entrées conservées dans l'historique local
+
 
 
 def ensure_app_dirs() -> None:
     """Crée les dossiers de l'application (idempotent)."""
-    for folder in (APP_DATA, BACKUP_DIR, STARTUP_BACKUP_DIR):
+    for folder in (APP_DATA, BACKUP_DIR, STARTUP_BACKUP_DIR, UPDATE_DIR):
         folder.mkdir(parents=True, exist_ok=True)
 
 

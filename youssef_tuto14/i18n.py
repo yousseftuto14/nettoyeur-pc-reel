@@ -217,6 +217,19 @@ TRANSLATIONS: dict[str, str] = {
         "لا توجد عمليات تنظيف مسجلة.\nتبقى الساعات الـ24 عند الصفر.",
     "Liste actualisée : vérifie son contenu puis clique à nouveau pour vider.":
         "تم تحديث القائمة : تحقق من محتواها ثم انقر مجدداً للتفريغ.",
+    # 5.6.0 — signature GPG, fond photo, historique des mises à jour
+    "SIGNATURE GPG DES RELEASES": "توقيع GPG للإصدارات",
+    "FOND PHOTO LOCAL": "خلفية صورة محلية",
+    "HISTORIQUE DES MISES À JOUR": "سجل التحديثات",
+    "COMMANDES DE VÉRIFICATION": "أوامر التحقق",
+    "CHOISIR UNE IMAGE": "اختيار صورة",
+    "RETIRER L'IMAGE": "إزالة الصورة",
+    "ACTUALISER L'HISTORIQUE": "تحديث السجل",
+    "VOIR LA RELEASE": "عرض الإصدار",
+    "Mise à jour disponible": "تحديث متاح",
+    "Installer la mise à jour": "تثبيت التحديث",
+    "Signature GPG": "توقيع GPG",
+    "Aucune image de fond.": "لا توجد صورة خلفية.",
 }
 
 _LISTENERS: list = []

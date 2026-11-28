@@ -16,8 +16,6 @@ from .config import PROTECTED_PROCESS_NAMES
 from .startup import is_protected
 from .utils import log
 
-_CACHE: dict[int, float] = {}
-
 
 @dataclass
 class ProcessInfo:
@@ -105,12 +103,10 @@ def list_processes(sort_by: str = "memory", limit: int | None = None) -> list[Pr
         except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess):
             continue
 
-    reverse = True
     if sort_by == "cpu":
-        results.sort(key=lambda item: item.cpu, reverse=reverse)
+        results.sort(key=lambda item: item.cpu, reverse=True)
     elif sort_by == "name":
         results.sort(key=lambda item: item.name.lower())
-        reverse = False
     else:
         results.sort(key=lambda item: item.memory_mb, reverse=True)
 

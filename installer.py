@@ -18,7 +18,7 @@ import customtkinter as ctk
 import winreg
 
 APP_NAME = "The Golden Clean"
-VERSION = "5.5.0"
+VERSION = "5.6.0"
 PUBLISHER = "The Golden Clean"
 UNINSTALL_KEY = r"Software\Microsoft\Windows\CurrentVersion\Uninstall\TheGoldenClean"
 
@@ -82,19 +82,26 @@ def _run_powershell(script: str) -> tuple[bool, str]:
 def _shortcut(path: Path, target: Path, working: Path) -> bool:
     if not target.exists():
         return False
+    # Échappement des apostrophes : un profil Windows peut contenir un "'".
+    shortcut_path = str(path).replace("'", "''")
+    target_path = str(target).replace("'", "''")
+    working_path = str(working).replace("'", "''")
     script = (
         "$ws = New-Object -ComObject WScript.Shell; "
-        f"$sc = $ws.CreateShortcut('{path}'); "
-        f"$sc.TargetPath = '{target}'; "
-        f"$sc.WorkingDirectory = '{working}'; "
-        f"$sc.IconLocation = '{target},0'; "
+        f"$sc = $ws.CreateShortcut('{shortcut_path}'); "
+        f"$sc.TargetPath = '{target_path}'; "
+        f"$sc.WorkingDirectory = '{working_path}'; "
+        f"$sc.IconLocation = '{target_path},0'; "
         "$sc.Save()"
     )
-    ok, _error = _run_powershell(script)
+    ok, error = _run_powershell(script)
+    if not ok:
+        print(f"Raccourci non créé ({path.name}) : {error}", file=sys.stderr)
     return ok
 
 
-def register_uninstall(installer_path: Path) -> None:
+def register_uninstall(installer_path: Path) -> bool:
+    """Enregistre la désinstallation ; retourne False si le registre a refusé."""
     try:
         root = winreg.HKEY_LOCAL_MACHINE if is_admin() else winreg.HKEY_CURRENT_USER
         with winreg.CreateKey(root, UNINSTALL_KEY) as key:
@@ -109,8 +116,10 @@ def register_uninstall(installer_path: Path) -> None:
             winreg.SetValueEx(
                 key, "DisplayIcon", 0, winreg.REG_SZ, str(app_executable())
             )
-    except Exception:
-        pass
+        return True
+    except Exception as exc:
+        print(f"Entrée de désinstallation non enregistrée : {exc}", file=sys.stderr)
+        return False
 
 
 def do_install() -> tuple[bool, str, int]:
@@ -141,10 +150,10 @@ def do_install() -> tuple[bool, str, int]:
 
     menu = start_menu_dir()
     menu.mkdir(parents=True, exist_ok=True)
-    _shortcut(menu / f"{APP_NAME}.lnk", exe, target)
+    shortcuts = 1 if _shortcut(menu / f"{APP_NAME}.lnk", exe, target) else 0
     desktop = desktop_dir()
-    if desktop.exists():
-        _shortcut(desktop / f"{APP_NAME}.lnk", exe, target)
+    if desktop.exists() and _shortcut(desktop / f"{APP_NAME}.lnk", exe, target):
+        shortcuts += 1
 
     # On embarque le désinstalleur dans le dossier d'installation :
     # la désinstallation reste disponible même si l'utilisateur supprime le Setup.
@@ -156,8 +165,11 @@ def do_install() -> tuple[bool, str, int]:
             installer_path = bundled_uninstaller
         except Exception:
             pass
-    register_uninstall(installer_path)
-    return True, str(target), copied
+    registered = register_uninstall(installer_path)
+    summary = f"{target} · {shortcuts} raccourci(s)" + (
+        "" if registered else " · entrée Windows non enregistrée"
+    )
+    return True, summary, copied
 
 
 def do_uninstall() -> tuple[bool, str]:
@@ -191,13 +203,20 @@ def do_uninstall() -> tuple[bool, str]:
         shutil.rmtree(start_menu_dir())
     except Exception:
         pass
+    registry_removed = False
     for root in (winreg.HKEY_LOCAL_MACHINE, winreg.HKEY_CURRENT_USER):
         try:
             winreg.DeleteKey(root, UNINSTALL_KEY)
+            registry_removed = True
             messages.append("Entrée Windows retirée.")
-        except Exception:
-            pass
-    return True, "\n".join(messages)
+        except OSError:
+            continue
+    if not registry_removed:
+        messages.append("Aucune entrée Windows à retirer (ou accès refusé).")
+    ok = not target.exists()
+    if not ok:
+        messages.append("Redémarre Windows pour supprimer l'exécutable encore ouvert.")
+    return ok, "\n".join(messages)
 
 
 def launch_app() -> None:
@@ -206,15 +225,20 @@ def launch_app() -> None:
         subprocess.Popen([str(exe)], cwd=str(exe.parent))
 
 
-def stop_running_app() -> None:
+def stop_running_app() -> bool:
     """Ferme l'application avant de remplacer son exécutable (mode --update)."""
-    subprocess.run(
-        ["taskkill", "/F", "/IM", "The Golden Clean.exe"],
-        capture_output=True,
-        text=True,
-        timeout=15,
-        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-    )
+    try:
+        subprocess.run(
+            ["taskkill", "/F", "/IM", "The Golden Clean.exe"],
+            capture_output=True,
+            text=True,
+            timeout=15,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+        return True
+    except (OSError, subprocess.SubprocessError) as exc:
+        print(f"Fermeture de l'application impossible : {exc}", file=sys.stderr)
+        return False
 
 
 def run_headless() -> None:

@@ -185,7 +185,7 @@ class GradientStrip(ctk.CTkFrame):
         )
         self.canvas.pack(fill="x")
         self.color = color
-        self.bind("<Configure>", lambda _event: schedule_paint(self, self._paint, 120))
+        self.bind("<Configure>", lambda _event=None: schedule_paint(self, self._paint, 120))
 
     def _paint(self) -> None:
         self.canvas.delete("all")
@@ -285,7 +285,7 @@ class MiniChart(ctk.CTkFrame):
             self, height=height, bg=background, highlightthickness=0, bd=0
         )
         self.canvas.pack(fill="x", expand=True)
-        self.bind("<Configure>", lambda _event: schedule_paint(self, self._paint, 120))
+        self.bind("<Configure>", lambda _event=None: schedule_paint(self, self._paint, 120))
 
     def push(self, value: float) -> None:
         target = chart_points()
@@ -376,7 +376,7 @@ class FreedChart(ctk.CTkFrame):
         )
         self.canvas.grid(row=1, column=0, sticky="ew", padx=8, pady=(0, 8))
         self.canvas.grid_remove()
-        self.canvas.bind("<Configure>", lambda _event: schedule_paint(self, self._paint, 120))
+        self.canvas.bind("<Configure>", lambda _event=None: schedule_paint(self, self._paint, 120))
 
     def refresh(self) -> None:
         """Relit l'historique (jamais de valeurs fabriquées) et redessine."""
@@ -473,7 +473,7 @@ class FreedDonut(ctk.CTkFrame):
         self.canvas.grid(row=0, column=0, sticky="nsew", padx=8, pady=8)
         self.canvas.grid_remove()
         self.canvas.bind(
-            "<Configure>", lambda _event: schedule_paint(self, self._paint, 120)
+            "<Configure>", lambda _event=None: schedule_paint(self, self._paint, 120)
         )
 
     def set_slices(self, slices: list[dict], total_freed: int = 0) -> None:
@@ -572,14 +572,14 @@ class ModernList(ctk.CTkFrame):
         self.canvas.pack(side="left", fill="both", expand=True, padx=(10, 0), pady=10)
         self.scrollbar.pack(side="right", fill="y", pady=10, padx=(4, 8))
 
-        self.canvas.bind("<Configure>", lambda _event: schedule_paint(self, self._paint, 120))
+        self.canvas.bind("<Configure>", lambda _event=None: schedule_paint(self, self._paint, 120))
         self.canvas.bind("<MouseWheel>", self._on_wheel)
         self.canvas.bind("<ButtonPress-1>", self._on_click)
         self.canvas.bind("<Double-Button-1>", self._on_double)
         for keysym in ("<Up>", "<Down>", "<Left>", "<Right>", "<Return>"):
             self.canvas.bind(keysym, self._on_key)
         self.canvas.bind("<Motion>", self._on_motion)
-        self.canvas.bind("<Leave>", lambda _event: self._clear_hover())
+        self.canvas.bind("<Leave>", lambda _event=None: self._clear_hover())
 
     # ------------------------------------------------------------------
     def set_rows(self, rows: list[dict]) -> None:
@@ -932,7 +932,7 @@ class FolderTreemap(ctk.CTkFrame):
         )
         self.canvas.pack(fill="both", expand=True, padx=8, pady=(0, 8))
         self.canvas.pack_forget()
-        self.canvas.bind("<Configure>", lambda _event: schedule_paint(self, self._paint, 120))
+        self.canvas.bind("<Configure>", lambda _event=None: schedule_paint(self, self._paint, 120))
         self.canvas.bind("<Motion>", self._on_motion)
         self.canvas.bind("<Leave>", self._on_leave)
         attach_tooltip(self.canvas, "")
@@ -1085,7 +1085,7 @@ class HourlyBars(ctk.CTkFrame):
         )
         self.canvas.pack(fill="x", padx=8, pady=(0, 8))
         self.canvas.pack_forget()
-        self.canvas.bind("<Configure>", lambda _event: schedule_paint(self, self._paint, 120))
+        self.canvas.bind("<Configure>", lambda _event=None: schedule_paint(self, self._paint, 120))
         self.canvas.bind("<Motion>", self._on_motion)
         self.canvas.bind("<Leave>", self._on_leave)
         attach_tooltip(self.canvas, "")

@@ -5,8 +5,9 @@ from __future__ import annotations
 import json
 import re
 from datetime import date
+from pathlib import Path
 
-from . import config, settings_history
+from . import config, settings_history, utils
 from .utils import log
 
 
@@ -25,6 +26,8 @@ DEFAULTS = {
     "font_scale": 1.0,           # 1.0 / 1.15 / 1.30, jamais au-delà
     "kiosk_mode": False,         # plein écran réversible, PAS un verrouillage
     "high_contrast": False,      # contraste renforcé, cumulable avec tous les modes
+    # 5.6.0 — fond photo local (chemin absolu) ; "" = aucun fond.
+    "photo_background": "",
     "language": "fr",            # "fr" (défaut) ou "ar" ; RTL partiel, voir i18n.py
     # 5.4.0 — ordre des cartes du tableau de bord (aucune carte ne peut disparaître)
     "dashboard_order": ["cpu", "ram", "gpu", "net"],
@@ -174,6 +177,44 @@ def set_high_contrast(enabled: bool) -> bool:
     value = bool(enabled)
     data = load()
     data["high_contrast"] = value
+    save(data)
+    return value
+
+
+def normalize_photo_background(value) -> str:
+    """Valide un fond photo : fichier IMAGE local réel, borné et sûr.
+
+    Une valeur absente, distante, corrompue ou devenue introuvable redevient
+    ``""`` : l'interface n'affiche jamais un chemin qui n'existe plus.
+    """
+    text = str(value or "").strip().strip('"')
+    if not text or text.lower().startswith(("http://", "https://", "file://")):
+        return ""
+    try:
+        path = Path(text).expanduser()
+        if not path.is_file() or path.is_symlink():
+            return ""
+        if path.suffix.lower() not in config.PHOTO_SUFFIXES:
+            return ""
+        if path.stat().st_size > config.MAX_PHOTO_BYTES:
+            return ""
+        if not utils.is_path_safe(path):
+            return ""
+        return str(path.resolve())
+    except (OSError, ValueError):
+        return ""
+
+
+def get_photo_background() -> str:
+    """Chemin de l'image de fond persistée (ou chaîne vide)."""
+    return normalize_photo_background(load().get("photo_background", ""))
+
+
+def set_photo_background(path) -> str:
+    """Persiste le fond photo après validation ; ``None``/``""`` le retire."""
+    value = normalize_photo_background(path)
+    data = load()
+    data["photo_background"] = value
     save(data)
     return value
 
@@ -337,9 +378,11 @@ def save(data: dict, source: str = "application") -> None:
             raw = json.loads(config.SETTINGS_FILE.read_text(encoding="utf-8"))
             if isinstance(raw, dict):
                 previous = raw
-        config.SETTINGS_FILE.write_text(
+        temporary = Path(str(config.SETTINGS_FILE) + ".tmp")
+        temporary.write_text(
             json.dumps(data, indent=2, ensure_ascii=False), encoding="utf-8"
         )
+        temporary.replace(config.SETTINGS_FILE)
     except Exception as exc:
         log(f"Écriture préférences : {exc}", "WARNING")
         return

@@ -397,10 +397,20 @@ def estimate_size(task: CleaningTask) -> int:
             if target.is_file():
                 total += target.stat().st_size
             elif target.is_dir():
-                for root, _dirs, files in __import__("os").walk(target):
+                for root, directories, files in __import__("os").walk(target):
+                    # Même garde-fou que pour la suppression : aucun chemin
+                    # interdit ni lien/jonction ne doit être compté.
+                    directories[:] = [
+                        name for name in directories
+                        if not (Path(root) / name).is_symlink()
+                        and utils.is_path_safe(Path(root) / name)
+                    ]
                     for name in files:
+                        child = Path(root) / name
+                        if child.is_symlink() or not utils.is_path_safe(child):
+                            continue
                         try:
-                            total += (Path(root) / name).stat().st_size
+                            total += child.stat().st_size
                         except OSError:
                             continue
         except OSError:

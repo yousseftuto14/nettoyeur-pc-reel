@@ -22,6 +22,13 @@ import customtkinter as ctk
 from . import config, settings
 from .utils import log
 
+# Pillow reste OPTIONNEL : l'import ne doit jamais casser le build ni l'app.
+try:  # pragma: no cover - dépend de l'environnement
+    from PIL import Image, ImageStat  # type: ignore[import-not-found]
+except Exception:  # Pillow absent : repli Tk / aucun calcul
+    Image = None  # type: ignore[assignment]
+    ImageStat = None  # type: ignore[assignment]
+
 # Copies figées des palettes : servent de source de vérité même après
 # plusieurs bascules (config.COLORS est, lui, modifié en place).
 LIGHT_PALETTE = dict(config.COLORS)
@@ -273,3 +280,56 @@ def apply_theme(
         except Exception as exc:
             log(f"Notification de thème : {exc}", "WARNING")
     return target
+
+
+# ---------------------------------------------------------------------------
+# 5.6.0 — fond photo : luminance moyenne et contraste automatique du texte.
+# ---------------------------------------------------------------------------
+def image_luminance(path, master=None) -> float | None:
+    """Luminance moyenne 0.0 (noir) à 1.0 (blanc), ou ``None`` si illisible.
+
+    Pillow est utilisé quand il est installé (lecture en flux + vignette 32×32,
+    jamais l'image complète en mémoire graphique). Sans Pillow, Tkinter/PhotoImage
+    tente la lecture ; les formats non pris en charge (JPEG selon la version de
+    Tk) retournent ``None`` sans jamais faire échouer l'interface.
+    """
+    try:
+        if Image is not None and ImageStat is not None:
+            with Image.open(str(path)) as source:
+                source = source.convert("RGB")
+                source.thumbnail((32, 32))
+                red, green, blue = ImageStat.Stat(source).mean[:3]
+            value = (0.299 * red + 0.587 * green + 0.114 * blue) / 255.0
+            return max(0.0, min(1.0, float(value)))
+        if master is None:
+            return None
+        import tkinter as tk
+
+        picture = tk.PhotoImage(file=str(path), master=master)
+        width, height = picture.width(), picture.height()
+        samples = 0
+        total = 0.0
+        step_x = max(1, width // 16)
+        step_y = max(1, height // 16)
+        for x in range(0, width, step_x):
+            for y in range(0, height, step_y):
+                pixel = str(picture.get(x, y)).lstrip("#")
+                if len(pixel) < 6:
+                    continue
+                red = int(pixel[0:2], 16)
+                green = int(pixel[2:4], 16)
+                blue = int(pixel[4:6], 16)
+                total += (0.299 * red + 0.587 * green + 0.114 * blue) / 255.0
+                samples += 1
+        return max(0.0, min(1.0, total / samples)) if samples else None
+    except Exception as exc:
+        log(f"Luminance image indisponible : {exc}", "WARNING")
+        return None
+
+
+def photo_text_color(path, master=None) -> str:
+    """Couleur de texte lisible sur le fond photo, ou ``""`` si non calculable."""
+    luminance = image_luminance(path, master)
+    if luminance is None:
+        return ""
+    return "#171208" if luminance >= 0.5 else "#FFF6DF"

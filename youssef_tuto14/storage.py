@@ -242,7 +242,8 @@ def collect_folder_tree(
         try:
             with os.scandir(folder) as entries:
                 for entry in entries:
-                    if cancelled() or count >= config.TREE_MAX_FILES:
+                    # La limite s'applique au TOTAL de l'arbre, pas par dossier.
+                    if cancelled() or state["files"] >= config.TREE_MAX_FILES:
                         state["truncated"] = True
                         break
                     try:

@@ -13,6 +13,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tkinter as tk
 import threading
 import time
 import urllib.error
@@ -30,8 +31,8 @@ from . import (
     benchmark, cleaner, clean_history, clean_profiles, config, desktop_widgets,
     duplicates, file_filters, folder_compare, global_search, html_report, i18n,
     lan_sync, monitor, notifications, preferences_io, processes, protection,
-    recycle_bin, session_timer, settings, settings_history, startup, storage,
-    theme, tree_browser, updater, usb_scan, utils, version_history,
+    recycle_bin, release_signing, session_timer, settings, settings_history,
+    startup, storage, theme, tree_browser, updater, usb_scan, utils, version_history,
 )
 from .config import COLORS
 from . import modernui
@@ -509,6 +510,9 @@ class TheGoldenCleanApp(ctk.CTk):
         self.kiosk_mode = settings.get_kiosk_mode()
         self.preferences = settings.load()
         self.dashboard_order = settings.get_dashboard_order()
+        self.photo_background = settings.get_photo_background()
+        self._photo_image = None
+        self._photo_preview_image = None
         self.session = session_timer.SessionTimer(on_trigger=self._on_session_end)
         # Aucun listener n'est encore enregistré : ce apply_theme() initial ne
         # peut donc pas provoquer de reconstruction après l'affichage.
@@ -559,6 +563,10 @@ class TheGoldenCleanApp(ctk.CTk):
         self.poll_count = 0
         self._resize_timer: str | None = None
         self.update_busy = False  # évite deux téléchargements / lancements concurrents
+        self.update_check_busy = False  # évite deux vérifications GitHub concurrentes
+        self.update_history_generation = 0
+        self.update_history_list_visible = False
+        self.selected_update_entry: dict | None = None
         self.duplicate_groups: list[dict] = []
         self.duplicate_cancel: threading.Event | None = None
         self.duplicate_scanning = False
@@ -586,6 +594,10 @@ class TheGoldenCleanApp(ctk.CTk):
         self.dev_changes: list[dict] = []
         self.dev_watch_timer: str | None = None
         self.dev_busy = False
+        self.dev_git_generation = 0
+        self.dev_git_busy = False
+        self.dev_artifact_generation = 0
+        self.dev_artifact_busy = False
         self.dev_release_links: dict[str, dict[str, str]] = {}
         self._pending_theme_rebuild = False
         self.assistant_window: ctk.CTkToplevel | None = None
@@ -636,10 +648,18 @@ class TheGoldenCleanApp(ctk.CTk):
         self.tree_root_var = ctk.StringVar(value="")
 
         _refresh_font_constants()  # applique l'échelle avant la création des polices
+        # Fond photo : Canvas créé PREMIER, donc toujours derrière la barre
+        # latérale et le contenu. Aucune géométrie n'est modifiée ensuite.
+        self.photo_canvas = tk.Canvas(
+            self, highlightthickness=0, bd=0, takefocus=False,
+            bg=COLORS["bg"],
+        )
+        self.photo_canvas.place(x=0, y=0, relwidth=1, relheight=1)
         # Construction complète hors écran, puis une seule apparition.
         self._build_sidebar()
         self._build_content()
         self._apply_kiosk_state()
+        self._apply_photo_background()
         self.show_view("monitoring")
         self.widget_manager = desktop_widgets.WidgetManager(self, self.monitor_service)
         self.bind("<Configure>", self._on_root_configure)
@@ -660,6 +680,8 @@ class TheGoldenCleanApp(ctk.CTk):
         self._startup_ready = True
         modernui.PAINT_PAUSED = False
         self._repaint_all(self)
+        if self.photo_background:
+            self._apply_photo_background()  # taille réelle connue après affichage
         self.monitor_service.start()
         self.widget_manager.restore_all()
         self.after(80, self._poll)
@@ -701,6 +723,10 @@ class TheGoldenCleanApp(ctk.CTk):
         self._resize_timer = None
         modernui.PAINT_PAUSED = False
         self._repaint_all(self)
+        if self.photo_background:
+            # Simple redimensionnement de l'image : aucune reconstruction de
+            # l'interface, aucune modification de géométrie des vues.
+            self._apply_photo_background()
 
     def _repaint_all(self, widget) -> None:
         painter = getattr(widget, "_paint", None)
@@ -868,6 +894,7 @@ class TheGoldenCleanApp(ctk.CTk):
         self._build_sidebar()
         self._build_content()
         self._apply_kiosk_state()
+        self._apply_photo_background()
         self.show_view(self.current_view)
         self.widget_manager.retheme_all()
         if self.assistant_window is not None:
@@ -1061,6 +1088,14 @@ class TheGoldenCleanApp(ctk.CTk):
 
     def show_view(self, key: str) -> None:
         self.current_view = key
+        if key != "dev" and getattr(self, "dev_watch_timer", None):
+            # Le surveillance 2 s s'arrête hors de l'onglet : aucun thread ou
+            # timer fantôme ne continue à scanner les projets en arrière-plan.
+            try:
+                self.after_cancel(self.dev_watch_timer)
+            except Exception:
+                pass
+            self.dev_watch_timer = None
         for name, view in self.views.items():
             view.tkraise() if name == key else view.lower()
         titles = {
@@ -1106,6 +1141,8 @@ class TheGoldenCleanApp(ctk.CTk):
             self._refresh_settings_history_ui()
         elif key == "statistics":
             self._refresh_statistics()
+        elif key == "about":
+            self._refresh_update_history()
         elif key == "dev":
             self._dev_on_show()
         elif key == "tree":
@@ -1615,6 +1652,154 @@ class TheGoldenCleanApp(ctk.CTk):
             )
             return False
         return True
+
+    # ------------------------------------------------------------------
+    # 5.6.0 — fond photo local : aucun rebuild, contraste selon luminance.
+    # ------------------------------------------------------------------
+    def _photo_image_for(self, path: str, max_width: int, max_height: int):
+        """PhotoImage redimensionné ; Pillow reste optionnel."""
+        try:
+            from PIL import ImageTk  # type: ignore[import-not-found]
+
+            if theme.Image is not None:
+                with theme.Image.open(path) as source:
+                    source = source.convert("RGB")
+                    source.thumbnail((max(1, max_width), max(1, max_height)))
+                    return ImageTk.PhotoImage(source)
+        except Exception as exc:
+            log(f"Aperçu Pillow indisponible : {exc}", "DEBUG")
+        try:
+            picture = tk.PhotoImage(file=path, master=self)
+            factor = max(
+                1,
+                picture.width() // max(1, max_width),
+                picture.height() // max(1, max_height),
+            )
+            return picture.subsample(factor) if factor > 1 else picture
+        except Exception as exc:
+            log(f"Fond photo illisible : {exc}", "WARNING")
+            return None
+
+    def _preview_image_for(self, path: str, width: int, height: int):
+        """Aperçu CTkImage (HiDPI) quand Pillow est présent, sinon PhotoImage."""
+        try:
+            if theme.Image is not None:
+                return ctk.CTkImage(
+                    light_image=theme.Image.open(path), size=(width, height)
+                )
+        except Exception as exc:
+            log(f"Aperçu CTkImage indisponible : {exc}", "DEBUG")
+        return self._photo_image_for(path, width, height)
+
+    def _restore_photo_containers(self) -> None:
+        for name in ("sidebar", "content_root"):
+            widget = getattr(self, name, None)
+            if self._alive(widget):
+                widget.configure(fg_color=COLORS["bg"])
+        for name in ("header_title", "session_timer_label"):
+            widget = getattr(self, name, None)
+            if self._alive(widget):
+                widget.configure(text_color=COLORS["text"])
+        for name in ("admin_status", "perf_status_label"):
+            widget = getattr(self, name, None)
+            if self._alive(widget):
+                widget.configure(text_color=COLORS["text_muted"])
+
+    def _apply_photo_background(self, notify: bool = False) -> bool:
+        """Applique ou retire le fond photo sans reconstruire l'interface."""
+        canvas = getattr(self, "photo_canvas", None)
+        if not self._alive(canvas):
+            return False
+        canvas.delete("all")
+        self._photo_image = None
+        canvas.configure(bg=COLORS["bg"])
+        path = settings.get_photo_background()
+        self.photo_background = path
+        if not path:
+            self._restore_photo_containers()
+            self._refresh_photo_ui()
+            return True
+        image = self._photo_image_for(
+            path, max(1, self.winfo_width()), max(1, self.winfo_height())
+        )
+        if image is None:
+            settings.set_photo_background("")  # ne jamais afficher un réglage menteur
+            self.photo_background = ""
+            if notify:
+                messagebox.showwarning(
+                    "Fond photo",
+                    "Cette image ne peut pas être affichée. Le fond photo a été retiré.",
+                    parent=self,
+                )
+            self._refresh_photo_ui()
+            return False
+        self._photo_image = image
+        canvas.create_image(
+            max(1, self.winfo_width()) // 2, max(1, self.winfo_height()) // 2,
+            image=image, anchor="center",
+        )
+        color = theme.photo_text_color(path, master=self) or COLORS["text"]
+        for name in ("sidebar", "content_root"):
+            widget = getattr(self, name, None)
+            if self._alive(widget):
+                widget.configure(fg_color="transparent")
+        for name in ("header_title", "session_timer_label"):
+            widget = getattr(self, name, None)
+            if self._alive(widget):
+                widget.configure(text_color=color)
+        for name in ("admin_status", "perf_status_label"):
+            widget = getattr(self, name, None)
+            if self._alive(widget):
+                widget.configure(text_color=color)
+        self._refresh_photo_ui()
+        return True
+
+    def _refresh_photo_ui(self) -> None:
+        self._photo_preview_image = None
+        label = getattr(self, "photo_preview_label", None)
+        if self._alive(label):
+            path = settings.get_photo_background()
+            if path:
+                preview = self._preview_image_for(path, 300, 120)
+                if preview is not None:
+                    self._photo_preview_image = preview
+                    label.configure(image=preview, text="")
+                else:
+                    label.configure(image=None, text="Aperçu indisponible.")
+            else:
+                label.configure(image=None, text="Aucune image de fond.")
+        button = getattr(self, "photo_remove_button", None)
+        if self._alive(button):
+            button.configure(state="normal" if self.photo_background else "disabled")
+
+    def _choose_photo_background(self) -> None:
+        if not self._guard_visual_change():
+            return
+        patterns = " ".join("*" + suffix for suffix in config.PHOTO_SUFFIXES)
+        path = filedialog.askopenfilename(
+            title="Choisir une image de fond locale",
+            filetypes=[("Images", patterns), ("Tous les fichiers", "*.*")],
+            parent=self,
+        )
+        if not path:
+            return
+        normalized = settings.set_photo_background(path)
+        if not normalized:
+            messagebox.showerror(
+                "Fond photo",
+                "Image invalide : fichier local, format image et taille ≤ 12 Mo requis.",
+                parent=self,
+            )
+            return
+        self._apply_photo_background(notify=True)
+        log(f"Fond photo enregistré : {normalized}")
+
+    def _remove_photo_background(self) -> None:
+        if not self._guard_visual_change():
+            return
+        settings.set_photo_background("")
+        self._apply_photo_background()
+        log("Fond photo retiré.")
 
     # ------------------------------------------------------------------
     # Thème personnalisé (4e mode) et taille du texte
@@ -6861,7 +7046,7 @@ class TheGoldenCleanApp(ctk.CTk):
             card, text=f"BUILD {VERSION}  ·  GEEK EDITION", font=FONT_CAPS,
             text_color=COLORS["text_muted"],
         ).pack(pady=(0, 12))
-        ctk.CTkButton(
+        self.update_button = ctk.CTkButton(
             card,
             text=tr("VÉRIFIER LES MISES À JOUR"),
             anchor=rtl_anchor(), font=FONT_BUTTON,
@@ -6871,7 +7056,8 @@ class TheGoldenCleanApp(ctk.CTk):
             height=36,
             corner_radius=12,
             command=self._check_updates,
-        ).pack(pady=(0, 14))
+        )
+        self.update_button.pack(pady=(0, 14))
         for fact in (
             "Télémétrie temps réel : CPU · RAM · GPU · Réseau · Disque",
             f"{len(cleaner.get_tasks())} modules de nettoyage certifiés sûrs",
@@ -6885,6 +7071,162 @@ class TheGoldenCleanApp(ctk.CTk):
             ctk.CTkLabel(
                 card, text=fact, font=FONT_BODY, text_color=COLORS["text_muted"]
             ).pack(pady=2)
+
+        # 5.6.0 — signature GPG : valeurs publiques, jamais de secret affiché.
+        ctk.CTkLabel(
+            card, text=tr("SIGNATURE GPG DES RELEASES"), font=FONT_H2,
+            text_color=COLORS["text"], anchor=rtl_anchor(), justify=rtl_justify(),
+        ).pack(pady=(22, 6))
+        ctk.CTkLabel(
+            card, text=f"Empreinte publique : {config.GPG_FINGERPRINT}",
+            font=FONT_MONO_MID, text_color=COLORS["accent"], wraplength=680,
+            anchor=rtl_anchor(), justify=rtl_justify(),
+        ).pack(pady=(0, 4))
+        ctk.CTkLabel(
+            card, text=f"Identité : {config.GPG_KEY_UID}", font=FONT_SMALL,
+            text_color=COLORS["text_muted"], wraplength=680,
+            anchor=rtl_anchor(), justify=rtl_justify(),
+        ).pack(pady=(0, 4))
+        self.gpg_status_label = ctk.CTkLabel(
+            card,
+            text=(
+                "GnuPG détecté sur cet appareil."
+                if release_signing.is_available()
+                else "GnuPG absent : vérification GPG non automatique sur cet appareil."
+            ),
+            font=FONT_SMALL, text_color=COLORS["info"],
+            anchor=rtl_anchor(), justify=rtl_justify(),
+        )
+        self.gpg_status_label.pack(pady=(0, 4))
+        ctk.CTkLabel(
+            card,
+            text=(
+                "Vérification automatique de l'updater : taille + SHA-256 uniquement. "
+                "La vérification GPG complète nécessite GnuPG chez toi "
+                "(importer la clé publique puis gpg --verify). Aucune clé privée "
+                "n'est affichée ni générée par l'application."
+            ),
+            font=FONT_SMALL, text_color=COLORS["text_muted"], wraplength=680,
+            justify=rtl_justify(), anchor=rtl_anchor(),
+        ).pack(pady=(0, 8))
+        gpg_row = ctk.CTkFrame(card, fg_color="transparent")
+        gpg_row.pack(pady=(0, 10))
+        ctk.CTkButton(
+            gpg_row, text="VOIR LA CLÉ PUBLIQUE", height=36, width=210,
+            font=FONT_SMALL, corner_radius=10,
+            fg_color=COLORS["panel_light"], border_width=1,
+            border_color=COLORS["border"], text_color=COLORS["text"],
+            command=lambda: self._open_public_key(),
+        ).pack(side="left", padx=(0, 8))
+        ctk.CTkButton(
+            gpg_row, text="COPIER L'EMPREINTE", height=36, width=200,
+            font=FONT_SMALL, corner_radius=10,
+            fg_color=COLORS["panel_light"], border_width=1,
+            border_color=COLORS["border"], text_color=COLORS["text"],
+            command=self._copy_gpg_fingerprint,
+        ).pack(side="left", padx=(0, 8))
+        ctk.CTkButton(
+            gpg_row, text="COMMANDES DE VÉRIFICATION", height=36, width=240,
+            font=FONT_SMALL, corner_radius=10,
+            fg_color=COLORS["panel_light"], border_width=1,
+            border_color=COLORS["border"], text_color=COLORS["text"],
+            command=self._show_gpg_verification,
+        ).pack(side="left")
+
+        # 5.6.0 — fond photo local, contraste calculé depuis la luminance.
+        ctk.CTkLabel(
+            card, text=tr("FOND PHOTO LOCAL"), font=FONT_H2,
+            text_color=COLORS["text"], anchor=rtl_anchor(), justify=rtl_justify(),
+        ).pack(pady=(18, 6))
+        self.photo_preview_label = ctk.CTkLabel(
+            card, text="Aucune image de fond.", width=300, height=120,
+            font=FONT_SMALL, text_color=COLORS["text_muted"],
+            fg_color=COLORS["panel_light"], corner_radius=10,
+        )
+        self.photo_preview_label.pack(pady=(0, 8))
+        photo_row = ctk.CTkFrame(card, fg_color="transparent")
+        photo_row.pack(pady=(0, 6))
+        ctk.CTkButton(
+            photo_row, text="CHOISIR UNE IMAGE", height=36, width=200,
+            font=FONT_SMALL, corner_radius=10,
+            fg_color=COLORS["accent"], hover_color=COLORS["accent_hover"],
+            text_color=COLORS["bg"], command=self._choose_photo_background,
+        ).pack(side="left", padx=(0, 8))
+        self.photo_remove_button = ctk.CTkButton(
+            photo_row, text="RETIRER L'IMAGE", height=36, width=180,
+            font=FONT_SMALL, corner_radius=10, state="disabled",
+            fg_color=COLORS["panel_light"], border_width=1,
+            border_color=COLORS["border"], text_color=COLORS["text"],
+            command=self._remove_photo_background,
+        )
+        self.photo_remove_button.pack(side="left")
+        ctk.CTkLabel(
+            card,
+            text="Image locale uniquement (PNG/JPEG/BMP/GIF/WebP, 12 Mo maximum). "
+                 "Contraste du texte calculé depuis la luminance moyenne. "
+                 "Aucun changement de géométrie, aucun rebuild après affichage.",
+            font=FONT_SMALL, text_color=COLORS["text_muted"], wraplength=680,
+            justify=rtl_justify(), anchor=rtl_anchor(),
+        ).pack(pady=(0, 10))
+
+        # 5.6.0 — historique réel des mises à jour (registre + dossier + journal).
+        ctk.CTkLabel(
+            card, text=tr("HISTORIQUE DES MISES À JOUR"), font=FONT_H2,
+            text_color=COLORS["text"], anchor=rtl_anchor(), justify=rtl_justify(),
+        ).pack(pady=(18, 6))
+        self.update_history_empty = ctk.CTkLabel(
+            card,
+            text="Aucune mise à jour téléchargée : le dossier updates et le journal "
+                 "ne contiennent aucune entrée.",
+            font=FONT_SMALL, text_color=COLORS["text_muted"], wraplength=660,
+            anchor=rtl_anchor(), justify=rtl_justify(),
+        )
+        self.update_history_empty.pack(pady=(0, 8))
+        self.update_history_list = ModernList(
+            card,
+            columns=[
+                {"key": "date", "label": "DATE", "width": 140, "font": FONT_SMALL},
+                {"key": "version", "label": "VERSION", "width": 80, "font": FONT_SMALL},
+                {"key": "size", "label": "TAILLE", "width": 90, "font": FONT_SMALL},
+                {"key": "state", "label": "ÉTAT", "width": 150, "font": FONT_SMALL},
+                {"key": "sha256", "label": "SHA-256", "width": 150, "font": FONT_SMALL},
+                {"key": "path", "label": "CHEMIN", "font": FONT_SMALL},
+            ],
+            row_height=30, height=170, on_select=self._on_update_history_select,
+        )
+        self.update_history_list.pack_forget()
+        self.update_history_detail = ctk.CTkLabel(
+            card, text="Sélectionne une ligne pour voir le chemin complet.",
+            font=FONT_SMALL, text_color=COLORS["text_muted"], wraplength=680,
+            anchor="w", justify="left",
+        )
+        self.update_history_detail.pack(pady=(0, 6))
+        history_row = ctk.CTkFrame(card, fg_color="transparent")
+        history_row.pack(pady=(0, 12))
+        ctk.CTkButton(
+            history_row, text="ACTUALISER L'HISTORIQUE", height=36, width=220,
+            font=FONT_SMALL, corner_radius=10,
+            fg_color=COLORS["panel_light"], border_width=1,
+            border_color=COLORS["border"], text_color=COLORS["text"],
+            command=self._refresh_update_history,
+        ).pack(side="left", padx=(0, 8))
+        ctk.CTkButton(
+            history_row, text="OUVRIR LE DOSSIER", height=36, width=200,
+            font=FONT_SMALL, corner_radius=10,
+            fg_color=COLORS["panel_light"], border_width=1,
+            border_color=COLORS["border"], text_color=COLORS["text"],
+            command=self._open_update_folder,
+        ).pack(side="left", padx=(0, 8))
+        self.update_release_button = ctk.CTkButton(
+            history_row, text="VOIR LA RELEASE", height=36, width=180,
+            font=FONT_SMALL, corner_radius=10, state="disabled",
+            fg_color=COLORS["panel_light"], border_width=1,
+            border_color=COLORS["border"], text_color=COLORS["accent"],
+            command=self._view_update_release,
+        )
+        self.update_release_button.pack(side="left")
+        self._refresh_photo_ui()
+        self._refresh_update_history()
 
         ctk.CTkLabel(
             card, text="APPARENCE", font=FONT_H2, text_color=COLORS["text"]
@@ -7175,6 +7517,111 @@ class TheGoldenCleanApp(ctk.CTk):
             font=FONT_MONO, text_color=COLORS["accent"],
         ).pack(pady=(16, 24))
 
+    def _open_public_key(self) -> None:
+        webbrowser.open_new_tab(config.GPG_PUBLIC_KEY_URL)
+        log(f"Clé publique GPG ouverte : {config.GPG_PUBLIC_KEY_URL}")
+
+    def _copy_gpg_fingerprint(self) -> None:
+        self.clipboard_clear()
+        self.clipboard_append(config.GPG_FINGERPRINT)
+        log("Empreinte GPG publique copiée.")
+
+    def _show_gpg_verification(self) -> None:
+        messagebox.showinfo(
+            "Vérification GPG",
+            release_signing.verification_hint(),
+            parent=self,
+        )
+
+    def _refresh_update_history(self) -> None:
+        """Lit le dossier updates et le journal hors thread UI."""
+        self.update_history_generation += 1
+        generation = self.update_history_generation
+
+        def worker() -> None:
+            try:
+                entries = updater.collect_update_history(compute_hashes=True)
+            except Exception as exc:
+                log(f"Historique des mises à jour : {exc}", "WARNING")
+                entries = []
+            # Tkinter n'autorise pas winfo_exists() hors du thread UI : on
+            # repasse uniquement par after(), comme les autres workers du projet.
+            try:
+                self.after(0, lambda: self._finish_update_history(entries, generation))
+            except Exception:
+                pass
+
+        threading.Thread(target=worker, daemon=True, name="tgc-update-history").start()
+
+    def _finish_update_history(self, entries: list[dict], generation: int) -> None:
+        if generation != self.update_history_generation or not self._alive(
+            getattr(self, "update_history_list", None)
+        ):
+            return
+        rows: list[dict] = []
+        for entry in entries:
+            digest = str(entry.get("sha256") or "")
+            rows.append(
+                {
+                    "date": str(entry.get("date") or "").replace("T", " ")[:19] or "—",
+                    "version": str(entry.get("version") or "") or "—",
+                    "size": utils.format_size(int(entry.get("size") or 0)),
+                    "state": str(entry.get("state") or "") or "—",
+                    "sha256": (digest[:12] + "…") if len(digest) >= 12 else "—",
+                    "path": str(entry.get("path") or ""),
+                    "html_url": str(entry.get("html_url") or ""),
+                    "size_bytes": int(entry.get("size") or 0),
+                    "digest": digest,
+                }
+            )
+        listing = self.update_history_list
+        listing.set_rows(rows)
+        if rows:
+            self.update_history_empty.pack_forget()
+            if not getattr(self, "update_history_list_visible", False):
+                listing.pack(fill="x", padx=12, pady=(0, 6))
+                self.update_history_list_visible = True
+        else:
+            listing.pack_forget()
+            self.update_history_list_visible = False
+            self.update_history_empty.pack(pady=(0, 8))
+        self.selected_update_entry = None
+        detail = getattr(self, "update_history_detail", None)
+        if self._alive(detail):
+            detail.configure(text="Sélectionne une ligne pour voir le chemin complet.")
+        button = getattr(self, "update_release_button", None)
+        if self._alive(button):
+            button.configure(state="disabled")
+
+    def _on_update_history_select(self, row: dict) -> None:
+        self.selected_update_entry = row
+        detail = getattr(self, "update_history_detail", None)
+        if self._alive(detail):
+            detail.configure(
+                text=(
+                    f"Chemin : {row.get('path', '')}\n"
+                    f"Taille : {utils.format_size(int(row.get('size_bytes') or 0))} · "
+                    f"SHA-256 : {row.get('digest') or '—'}\n"
+                    f"État : {row.get('state', '')}"
+                )
+            )
+        button = getattr(self, "update_release_button", None)
+        url = str(row.get("html_url") or "")
+        if self._alive(button):
+            button.configure(state="normal" if url.startswith("https://github.com/") else "disabled")
+
+    def _open_update_folder(self) -> None:
+        config.ensure_app_dirs()
+        utils.open_in_explorer(updater.UPDATE_DIR)
+
+    def _view_update_release(self) -> None:
+        row = self.selected_update_entry or {}
+        url = str(row.get("html_url") or "")
+        if not url.startswith("https://github.com/"):
+            log("Lien de release absent ou invalide pour cette entrée.", "WARNING")
+            return
+        webbrowser.open_new_tab(url)
+
     # ==================================================================
     # Console DEV (onglet 11) — suivi local, versions, builds, publication.
     # Tout est déclenché par un clic ; le PAT reste en mémoire, jamais logué.
@@ -7239,21 +7686,48 @@ class TheGoldenCleanApp(ctk.CTk):
             )
 
     def _dev_refresh_git(self) -> None:
+        """git en arrière-plan : jamais de blocage de l'interface (A→Z 5.6.0)."""
+        if self.dev_git_busy:
+            return
+        self.dev_git_busy = True
+        self.dev_git_generation += 1
+        generation = self.dev_git_generation
+        for attribute in ("dev_git_pc", "dev_git_android"):
+            box = getattr(self, attribute, None)
+            if self._alive(box):
+                box.configure(state="normal")
+                box.delete("1.0", "end")
+                box.insert("1.0", "Lecture git en cours…")
+                box.configure(state="disabled")
+
+        def worker() -> None:
+            texts = {}
+            for key in ("pc", "android"):
+                root = DEV_REPOS[key]["root"]
+                texts[key] = (
+                    "$ git status --short\n"
+                    + _dev_git_output(root, "status", "--short")
+                    + "\n\n$ git diff --stat\n"
+                    + _dev_git_output(root, "diff", "--stat")
+                )
+            try:
+                self.after(0, lambda: self._dev_finish_git(texts, generation))
+            except Exception:
+                pass
+
+        threading.Thread(target=worker, daemon=True, name="tgc-dev-git").start()
+
+    def _dev_finish_git(self, texts: dict[str, str], generation: int) -> None:
+        self.dev_git_busy = False
+        if generation != self.dev_git_generation:
+            return
         for key, attribute in (("pc", "dev_git_pc"), ("android", "dev_git_android")):
             box = getattr(self, attribute, None)
-            if not self._alive(box):
-                continue
-            root = DEV_REPOS[key]["root"]
-            text = (
-                "$ git status --short\n"
-                + _dev_git_output(root, "status", "--short")
-                + "\n\n$ git diff --stat\n"
-                + _dev_git_output(root, "diff", "--stat")
-            )
-            box.configure(state="normal")
-            box.delete("1.0", "end")
-            box.insert("1.0", text)
-            box.configure(state="disabled")
+            if self._alive(box):
+                box.configure(state="normal")
+                box.delete("1.0", "end")
+                box.insert("1.0", texts.get(key, ""))
+                box.configure(state="disabled")
         log("Console dev : état git actualisé (lecture seule).")
 
     def _dev_refresh_versions(self) -> None:
@@ -7283,17 +7757,43 @@ class TheGoldenCleanApp(ctk.CTk):
             self.dev_pc_next_var.set(_dev_read_version(pc_config, pattern_py))
         if not str(self.dev_android_next_var.get() or "").strip():
             self.dev_android_next_var.set(_dev_read_version(android_config, pattern_dart))
+        # Hachage des artefacts en arrière-plan (peut faire plusieurs Mo).
+        if self.dev_artifact_busy:
+            return
+        self.dev_artifact_busy = True
+        self.dev_artifact_generation += 1
+        generation = self.dev_artifact_generation
+
+        def worker() -> None:
+            try:
+                sizes = {key: _dev_artifact_info(DEV_REPOS[key]["artifact"])
+                         for key in ("pc", "android")}
+                try:
+                    self.after(0, lambda: self._dev_finish_artifacts(sizes, generation))
+                except Exception:
+                    pass
+            except Exception as exc:
+                log(f"Console dev : hachage artefact impossible ({exc})", "WARNING")
+                self.dev_artifact_busy = False
+
+        threading.Thread(target=worker, daemon=True, name="tgc-dev-artifacts").start()
+
+    def _dev_finish_artifacts(self, sizes: dict, generation: int) -> None:
+        self.dev_artifact_busy = False
+        if generation != self.dev_artifact_generation:
+            return
         for key, attribute in (("pc", "dev_artifact_pc"), ("android", "dev_artifact_android")):
             target = getattr(self, attribute, None)
-            if self._alive(target):
-                size, digest = _dev_artifact_info(DEV_REPOS[key]["artifact"])
-                target.configure(
-                    text=(
-                        f"{DEV_REPOS[key]['artifact'].name} : "
-                        f"{utils.format_size(size)} · SHA-256 {digest[:16]}…"
-                        if size else "Artefact absent — lance d'abord le build."
-                    )
+            if not self._alive(target):
+                continue
+            size, digest = sizes.get(key, (0, "—"))
+            target.configure(
+                text=(
+                    f"{DEV_REPOS[key]['artifact'].name} : "
+                    f"{utils.format_size(size)} · SHA-256 {digest[:16]}…"
+                    if size else "Artefact absent — lance d'abord le build."
                 )
+            )
 
     def _dev_refresh_links(self) -> None:
         for key, labels in (
@@ -7327,7 +7827,7 @@ class TheGoldenCleanApp(ctk.CTk):
         if not _dev_semver_ok(pc_new) or not _dev_semver_ok(android_new):
             messagebox.showerror(
                 "Versions",
-                "Utilise une version stable au format X.Y.Z (ex. 5.5.0).\n"
+                "Utilise une version stable au format X.Y.Z (ex. 5.6.0).\n"
                 "Aucun suffixe bêta / rc n'est accepté.",
                 parent=self,
             )
@@ -7505,32 +8005,50 @@ class TheGoldenCleanApp(ctk.CTk):
                 release_id = release.get("id")
                 if not release_id:
                     raise RuntimeError("Réponse GitHub sans identifiant de release.")
-                name = urllib.parse.quote(artifact.name)
-                primary = (
-                    f"https://uploads.github.com/repositories/{spec['id']}/releases/"
-                    f"{release_id}/assets?name={name}"
-                )
-
-                def progress(value: int) -> None:
-                    self.after(
-                        0,
-                        lambda p=value: self._dev_set_progress(p, f"Upload {artifact.name}…"),
+                def upload_asset(local: Path) -> dict:
+                    encoded = urllib.parse.quote(local.name)
+                    primary = (
+                        f"https://uploads.github.com/repositories/{spec['id']}/releases/"
+                        f"{release_id}/assets?name={encoded}"
                     )
 
-                try:
-                    uploaded = _dev_upload_asset(primary, token, artifact, progress)
-                except Exception as exc:
-                    detail = str(exc)
-                    if "404" not in detail and "301" not in detail:
-                        raise
-                    fallback = str(release.get("upload_url") or "")
-                    if "{?name,label}" in fallback:
-                        fallback = fallback.replace("{?name,label}", f"?name={name}")
-                    elif "?" not in fallback:
-                        fallback += f"?name={name}"
-                    if not fallback.startswith("http"):
-                        raise RuntimeError("Aucune URL d'upload valide renvoyée par GitHub.") from None
-                    uploaded = _dev_upload_asset(fallback, token, artifact, progress)
+                    def progress(value: int) -> None:
+                        self.after(
+                            0,
+                            lambda p=value: self._dev_set_progress(
+                                p, f"Upload {local.name}…"
+                            ),
+                        )
+
+                    try:
+                        return _dev_upload_asset(primary, token, local, progress)
+                    except Exception as exc:
+                        detail = str(exc)
+                        if "404" not in detail and "301" not in detail:
+                            raise
+                        fallback = str(release.get("upload_url") or "")
+                        if "{?name,label}" in fallback:
+                            fallback = fallback.replace("{?name,label}", f"?name={encoded}")
+                        elif "?" not in fallback:
+                            fallback += f"?name={encoded}"
+                        if not fallback.startswith("http"):
+                            raise RuntimeError(
+                                "Aucune URL d'upload valide renvoyée par GitHub."
+                            ) from None
+                        return _dev_upload_asset(fallback, token, local, progress)
+
+                uploaded = upload_asset(artifact)
+                # 5.6.0 — signatures détachées et clé publique si elles sont
+                # réellement présentes à côté de l'artefact (jamais inventées).
+                for companion in (
+                    artifact.with_name(artifact.name + ".asc"),
+                    artifact.parent / "TheGoldenClean-public-key.asc",
+                ):
+                    if companion.is_file() and companion != artifact:
+                        upload_asset(companion)
+                        log(f"Console dev : asset {companion.name} uploadé.")
+                    else:
+                        log(f"Console dev : asset {companion.name} absent, non uploadé.")
                 page = str(release.get("html_url") or f"https://github.com/{spec['repo']}/releases/latest")
                 direct = str(uploaded.get("browser_download_url") or "")
                 self.after(0, lambda: self._dev_publish_done(kind, page, direct))
@@ -7571,6 +8089,67 @@ class TheGoldenCleanApp(ctk.CTk):
         url = f"https://github.com/{DEV_REPOS[kind]['repo']}/releases/latest"
         webbrowser.open_new_tab(url)
         log(f"Console dev : ouverture GitHub {DEV_REPOS[kind]['label']} — {url}")
+
+    def _dev_sign_asset(self) -> None:
+        """Signature manuelle d'un asset : aucune clé n'est générée ici."""
+        if self.dev_busy:
+            messagebox.showinfo("Occupé", "Une opération console dev est déjà en cours.", parent=self)
+            return
+        if not release_signing.is_available():
+            messagebox.showwarning(
+                "Signature GPG",
+                "GnuPG (gpg.exe) est introuvable. Installe GnuPG puis relance "
+                "l'application pour signer un asset.",
+                parent=self,
+            )
+            log("Console dev : signature impossible, gpg absent.", "WARNING")
+            return
+        chosen = filedialog.askopenfilename(
+            title="Choisir l'asset de release à signer",
+            filetypes=[("Assets de release", "*.exe *.apk *.msi *.zip")],
+            parent=self,
+        )
+        if not chosen:
+            return
+        asset = Path(chosen).expanduser()
+        overwrite = False
+        if asset.with_name(asset.name + ".asc").exists():
+            if not messagebox.askyesno(
+                "Signature existante",
+                "Une signature .asc existe déjà pour cet asset. La remplacer ?",
+                parent=self,
+            ):
+                return
+            overwrite = True
+        self.dev_busy = True
+        self._dev_set_progress(1, "Signature GPG : préparation…")
+
+        def worker() -> None:
+            try:
+                signature = release_signing.sign_asset(asset, overwrite=overwrite)
+            except Exception as exc:
+                self.after(0, lambda detail=str(exc): self._dev_sign_failed(detail))
+                return
+            self.after(0, lambda target=signature: self._dev_sign_done(target))
+
+        threading.Thread(target=worker, daemon=True, name="tgc-gpg-sign").start()
+
+    def _dev_sign_done(self, signature: Path) -> None:
+        self.dev_busy = False
+        self._dev_set_progress(100, "Signature GPG terminée.")
+        log(f"Console dev : signature créée — {signature.name}.")
+        messagebox.showinfo(
+            "Signature GPG",
+            f"Signature détachée créée :\n{signature}\n\n"
+            "Aucune clé privée n'a été affichée ni enregistrée par l'application.",
+            parent=self,
+        )
+
+    def _dev_sign_failed(self, detail: str) -> None:
+        self.dev_busy = False
+        self._dev_set_progress(None, "Signature GPG échouée.")
+        log(f"Console dev : signature GPG échouée ({detail[:200]}).", "WARNING")
+        messagebox.showerror("Signature GPG", f"Signature impossible :\n{detail}", parent=self)
 
     def _build_dev(self, parent: ctk.CTkFrame) -> None:
         parent.grid_columnconfigure(0, weight=1)
@@ -7659,7 +8238,7 @@ class TheGoldenCleanApp(ctk.CTk):
         ).pack(side="left")
         ctk.CTkEntry(
             version_row, textvariable=self.dev_pc_next_var, width=110, height=34,
-            font=FONT_SMALL, placeholder_text="5.5.0",
+            font=FONT_SMALL, placeholder_text="5.6.0",
         ).pack(side="left", padx=(6, 14))
         ctk.CTkLabel(
             version_row, text="ANDROID", font=FONT_SMALL, text_color=COLORS["text_muted"]
@@ -7760,60 +8339,160 @@ class TheGoldenCleanApp(ctk.CTk):
             copy_button.grid(row=row + 3, column=0, sticky="w", padx=18, pady=(0, 12))
             setattr(self, f"dev_copy_{key}", copy_button)
 
+        # 5) Signature GPG des releases (manuelle, valeurs publiques seulement)
+        signing = card(
+            "SIGNATURE GPG (RELEASES)",
+            "Signature détachée .asc d'un asset choisi. La clé privée reste dans le "
+            "homedir dédié et n'est jamais affichée. Vérification auto = taille + SHA-256.",
+        )
+        ctk.CTkLabel(
+            signing, text=f"Empreinte publique : {config.GPG_FINGERPRINT}",
+            font=FONT_MONO_MID, text_color=COLORS["accent"], wraplength=620, anchor="w",
+        ).grid(row=2, column=0, sticky="w", padx=18, pady=(0, 4))
+        ctk.CTkLabel(
+            signing, text=f"Clé publique : {config.GPG_PUBLIC_KEY_URL}",
+            font=FONT_SMALL, text_color=COLORS["text_muted"], wraplength=620, anchor="w",
+        ).grid(row=3, column=0, sticky="w", padx=18, pady=(0, 4))
+        self.dev_gpg_status = ctk.CTkLabel(
+            signing,
+            text=(
+                "GnuPG détecté : OUI" if release_signing.is_available()
+                else "GnuPG détecté : NON — signature impossible sans GnuPG."
+            ),
+            font=FONT_SMALL,
+            text_color=COLORS["green"] if release_signing.is_available() else COLORS["warning"],
+            anchor="w",
+        )
+        self.dev_gpg_status.grid(row=4, column=0, sticky="w", padx=18, pady=(0, 8))
+        sign_row = ctk.CTkFrame(signing, fg_color="transparent")
+        sign_row.grid(row=5, column=0, sticky="w", padx=18, pady=(0, 14))
+        for text, command in (
+            ("SIGNER L'ASSET", self._dev_sign_asset),
+            ("VOIR LA CLÉ", self._open_public_key),
+            ("COPIER L'EMPREINTE", self._copy_gpg_fingerprint),
+        ):
+            ctk.CTkButton(
+                sign_row, text=text, height=36, font=FONT_SMALL,
+                fg_color=COLORS["panel_light"], border_width=1,
+                border_color=COLORS["border"], text_color=COLORS["text"],
+                command=command,
+            ).pack(side="left", padx=(0, 8))
+
         self._dev_refresh_versions()
         self._dev_render_changes()
-        self._dev_refresh_git()
+        for attribute in ("dev_git_pc", "dev_git_android"):
+            box = getattr(self, attribute, None)
+            if self._alive(box):
+                box.configure(state="normal")
+                box.delete("1.0", "end")
+                box.insert("1.0", "Lecture git différée : ouvre l'onglet Console Dev.")
+                box.configure(state="disabled")
         self._dev_refresh_links()
 
+    def _set_update_button_state(self, busy: bool) -> None:
+        button = getattr(self, "update_button", None)
+        if self._alive(button):
+            button.configure(state="disabled" if busy else "normal")
+
     def _check_updates(self) -> None:
-        """Vérification GitHub en arrière-plan (l'UI reste fluide)."""
+        """Vérification GitHub en arrière-plan, avec verrou anti-doublon."""
+        if self.update_check_busy or self.update_busy:
+            log("Mise à jour : vérification déjà en cours, ignorée.")
+            return
+        self.update_check_busy = True
+        self._set_update_button_state(True)
+
         def worker() -> None:
-            release = updater.check_latest()
-            self.after(0, lambda: self._offer_update(release))
+            try:
+                release = updater.check_latest()
+            except Exception as exc:
+                log(f"Mise à jour : vérification impossible ({exc})", "WARNING")
+                release = None
+            try:
+                self.after(0, lambda: self._offer_update(release))
+            except Exception:
+                pass
 
         threading.Thread(target=worker, daemon=True, name="tgc-updater").start()
 
     def _offer_update(self, release: dict | None) -> None:
-        """Mode automatique : télécharge puis lance l'installateur sans clic."""
-        if self.update_busy:
-            log("Mise à jour : une opération est déjà en cours, ignorée.")
-            return
+        """Consentement explicite avant tout téléchargement (jamais automatique)."""
+        self.update_check_busy = False
+        self._set_update_button_state(False)
         if not release:
-            log("Mise à jour : aucune nouvelle version disponible.")
+            log("Mise à jour : aucune nouvelle version stable disponible.")
+            return
+        if self.update_busy:
+            log("Mise à jour : opération déjà en cours, ignorée.")
+            return
+        digest = str(release.get("sha256") or "")
+        detail = (
+            f"Version stable {release['version']} disponible.\n"
+            f"Taille : {utils.format_size(int(release.get('size') or 0))}\n"
+            f"SHA-256 : {digest[:16]}…\n\n"
+            "Vérification automatique : taille + SHA-256 (HTTPS).\n"
+            "Télécharger l'installateur maintenant ?"
+        )
+        if not messagebox.askyesno("Mise à jour disponible", detail, parent=self):
+            log(f"Mise à jour {release['version']} refusée par l'utilisateur.")
             return
         self.update_busy = True
-        log(
-            f"Mise à jour auto : version {release['version']} détectée, "
-            "téléchargement en cours."
-        )
+        self._set_update_button_state(True)
+        log(f"Mise à jour : version {release['version']} acceptée, téléchargement.")
 
         def worker() -> None:
             try:
                 path = updater.download_release(release)
-                notifications.notify(
-                    "The Golden Clean",
-                    f"Mise à jour {release['version']} prête, installation en cours...",
-                )
-                self.after(0, lambda: self._launch_update(path))
             except Exception as exc:
-                self.after(
-                    0,
-                    lambda: (
-                        setattr(self, "update_busy", False),
-                        log(f"Mise à jour auto refusée : {exc}"),
-                    ),
-                )
+                try:
+                    self.after(
+                        0,
+                        lambda: (
+                            setattr(self, "update_busy", False),
+                            self._set_update_button_state(False),
+                            log(f"Mise à jour refusée : {exc}", "WARNING"),
+                        ),
+                    )
+                except Exception:
+                    pass
+                return
+            try:
+                self.after(0, lambda: self._offer_install(path, release))
+            except Exception:
+                pass
 
         threading.Thread(target=worker, daemon=True, name="tgc-download").start()
 
-    def _launch_update(self, path: Path) -> None:
-        log(f"Mise à jour auto : installateur prêt ({path}).")
-        if updater.launch_installer(path):
-            log("Mise à jour auto : installation lancée (UAC), fermeture de l'app.")
-            self.after(400, self.destroy)
+    def _offer_install(self, path: Path, release: dict) -> None:
+        """Deuxième accord explicite avant l'élévation UAC."""
+        if not messagebox.askyesno(
+            "Installer la mise à jour",
+            f"Installateur vérifié : {path.name}\n"
+            f"Version {release.get('version', '')} · taille + SHA-256 OK.\n\n"
+            "L'installation demandera les droits administrateur (UAC).\n"
+            "L'application se fermera si l'installation démarre.\n\n"
+            "Installer maintenant ?",
+            parent=self,
+        ):
+            self.update_busy = False
+            self._set_update_button_state(False)
+            log("Mise à jour : installation refusée après téléchargement.")
+            return
+        self._launch_update(path, release)
+
+    def _launch_update(self, path: Path, release: dict | None = None) -> None:
+        log(f"Mise à jour : installateur prêt ({path}).")
+        if updater.launch_installer(path, release):
+            log("Mise à jour : installation lancée (UAC), fermeture de l'app.")
+            self.after(400, self._close_after_update)
         else:
             self.update_busy = False
-            log(f"Mise à jour auto : lancement impossible ({path}).")
+            self._set_update_button_state(False)
+            log(f"Mise à jour : lancement impossible ({path}).")
+
+    def _close_after_update(self) -> None:
+        if self._alive(self):
+            self._on_close()
 
 
 def run() -> None:

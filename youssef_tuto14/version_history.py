@@ -45,6 +45,7 @@ def record_current_version(version: str | None = None) -> list[dict]:
         {"version": name, "date": datetime.now().strftime("%Y-%m-%d %H:%M:%S")}
     )
     try:
+        HISTORY_FILE.parent.mkdir(parents=True, exist_ok=True)
         temporary = Path(str(HISTORY_FILE) + ".tmp")
         temporary.write_text(
             json.dumps(entries, ensure_ascii=False, indent=2), encoding="utf-8"

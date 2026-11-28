@@ -1,4 +1,4 @@
-"""Smoke tests locaux de The Golden Clean 5.5.0 (non-régression 5.4.0).
+"""Smoke tests locaux de The Golden Clean 5.6.0 (non-régression 5.4/5.5).
 
 Aucun réseau, aucune télémétrie, aucun fichier utilisateur réel : APPDATA est
 redirigé vers un dossier temporaire avant l'import des modules. Les tests UI
@@ -51,14 +51,14 @@ def section(title: str) -> None:
 
 
 # ---------------------------------------------------------------------------
-section("1. Version 5.5.0 et identifiants techniques")
-check("config.VERSION", config.VERSION == "5.5.0", config.VERSION)
-check("version.VERSION", version.VERSION == "5.5.0", version.VERSION)
-check("__version__", __version__ == "5.5.0", __version__)
-check("installer.VERSION", installer.VERSION == "5.5.0", installer.VERSION)
+section("1. Version 5.6.0 et identifiants techniques")
+check("config.VERSION", config.VERSION == "5.6.0", config.VERSION)
+check("version.VERSION", version.VERSION == "5.6.0", version.VERSION)
+check("__version__", __version__ == "5.6.0", __version__)
+check("installer.VERSION", installer.VERSION == "5.6.0", installer.VERSION)
 app_source = (ROOT / "youssef_tuto14" / "app.py").read_text(encoding="utf-8")
-check("exemple Console Dev", "ex. 5.5.0" in app_source)
-check("placeholder Console Dev", 'placeholder_text="5.5.0"' in app_source)
+check("exemple Console Dev", "ex. 5.6.0" in app_source)
+check("placeholder Console Dev", 'placeholder_text="5.6.0"' in app_source)
 check("identifiant youssef_tuto14 conservé", (ROOT / "youssef_tuto14").is_dir())
 check("clé de registre conservée", "TheGoldenClean" in (ROOT / "youssef_tuto14" / "startup.py").read_text(encoding="utf-8"))
 
