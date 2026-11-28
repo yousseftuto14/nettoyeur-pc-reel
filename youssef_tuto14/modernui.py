@@ -61,6 +61,19 @@ def shade(hex_color: str, factor: float) -> str:
     )
 
 
+def tint(hex_color: str, strength: float) -> str:
+    """Mélange une couleur avec le blanc (fond clair The Golden Clean)."""
+    value = hex_color.lstrip("#")
+    try:
+        channels = [int(value[i : i + 2], 16) for i in (0, 2, 4)]
+    except ValueError:
+        return COLORS["panel_light"]
+    amount = max(0.0, min(1.0, strength))
+    return "#" + "".join(
+        f"{int(255 * (1 - amount) + channel * amount):02x}" for channel in channels
+    )
+
+
 def round_rect(
     canvas: tk.Canvas,
     x1: float, y1: float, x2: float, y2: float,
@@ -108,7 +121,7 @@ class GradientStrip(ctk.CTkFrame):
             factor = 0.25 + 0.75 * (index / steps)
             self.canvas.create_rectangle(
                 x, 0, x + width / steps + 1, 4,
-                fill=shade(self.color, factor), outline="",
+                fill=tint(self.color, factor), outline="",
             )
 
 
@@ -155,11 +168,11 @@ class NeonGauge(ctk.CTkFrame):
         for width, factor in ((16, 0.10), (12, 0.16)):
             canvas.create_arc(
                 *box, start=135, extent=-(self.current / 100) * 270,
-                style="arc", width=width, outline=shade(self.color, factor),
+                style="arc", width=width, outline=tint(self.color, factor),
             )
         canvas.create_arc(
             *box, start=135, extent=-270, style="arc", width=8,
-            outline=shade(self.color, 0.16),
+            outline=tint(self.color, 0.16),
         )
         canvas.create_arc(
             *box, start=135, extent=-(self.current / 100) * 270,
@@ -213,14 +226,14 @@ class MiniChart(ctk.CTkFrame):
         if len(coords) >= 4:
             canvas.create_polygon(
                 [points[0][0], height] + coords + [points[-1][0], height],
-                fill=shade(self.color, 0.16), outline="", smooth=True,
+                fill=tint(self.color, 0.16), outline="", smooth=True,
             )
-            canvas.create_line(coords, fill=shade(self.color, 0.45), width=5, smooth=True)
+            canvas.create_line(coords, fill=tint(self.color, 0.45), width=5, smooth=True)
             canvas.create_line(coords, fill=self.color, width=2, smooth=True)
         last_x, last_y = points[-1]
         canvas.create_oval(
             last_x - 5, last_y - 5, last_x + 5, last_y + 5,
-            fill=shade(self.color, 0.25), outline="",
+            fill=tint(self.color, 0.25), outline="",
         )
         canvas.create_oval(
             last_x - 2.5, last_y - 2.5, last_x + 2.5, last_y + 2.5,
@@ -256,7 +269,7 @@ class ModernList(ctk.CTkFrame):
         self.scrollbar = ctk.CTkScrollbar(
             self, orientation="vertical", command=self.canvas.yview,
             width=8, fg_color=COLORS["panel"], button_color=COLORS["border"],
-            button_hover_color=shade(COLORS["accent"], 0.7),
+            button_hover_color=tint(COLORS["accent"], 0.7),
         )
         self.canvas.configure(yscrollcommand=self.scrollbar.set)
         self.canvas.pack(side="left", fill="both", expand=True, padx=(10, 0), pady=10)
@@ -349,7 +362,7 @@ class ModernList(ctk.CTkFrame):
             y1 = offset + index * self.row_height
             y2 = y1 + self.row_height - 4
             if index == self.selected:
-                background = shade(COLORS["accent"], 0.20)
+                background = tint(COLORS["accent"], 0.20)
                 border = COLORS["accent"]
             elif index == self.hovered:
                 background = shade(COLORS["border"], 1.2)

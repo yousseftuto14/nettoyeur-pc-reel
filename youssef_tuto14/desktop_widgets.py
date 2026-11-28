@@ -11,7 +11,7 @@ import customtkinter as ctk
 
 from . import config, utils
 from .config import COLORS
-from .modernui import MiniChart, shade
+from .modernui import MiniChart, shade, tint
 
 METRICS: dict[str, dict] = {
     "cpu": {"label": "PROCESSEUR", "color": COLORS["accent"], "unit": "%"},
@@ -109,7 +109,7 @@ class WidgetControl(ctk.CTkToplevel):
         ):
             ctk.CTkButton(
                 frame, text=text, height=24, font=("Segoe UI", 9),
-                fg_color=shade(color, 0.16), text_color=color, command=command,
+                fg_color=tint(color, 0.16), text_color=color, command=command,
             ).pack(fill="x", padx=6, pady=2)
 
     def place_near(self) -> None:
@@ -413,7 +413,7 @@ class DesktopWidget(ctk.CTkToplevel):
         for text, command, color in buttons:
             ctk.CTkButton(
                 frame, text=text, height=25, font=("Segoe UI", 10),
-                fg_color=shade(color, 0.14), text_color=color, command=command,
+                fg_color=tint(color, 0.14), text_color=color, command=command,
             ).pack(fill="x", padx=8, pady=2)
         self._menu = menu
 

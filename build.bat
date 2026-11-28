@@ -9,13 +9,16 @@ python -m pip install -r requirements.txt
 echo.
 echo [2/3] Compilation de l'application (mode onedir = demarrage rapide)...
 python -m PyInstaller --noconfirm --clean --onedir --windowed ^
-  --name "The Golden Clean" main.py
+  --name "The Golden Clean" ^
+  --icon "assets\app_icon.ico" ^
+  --add-data "assets\app_icon.ico;assets" main.py
 if errorlevel 1 goto :fail
 
 echo.
 echo [3/3] Compilation de l'installateur a fichier unique...
 python -m PyInstaller --noconfirm --clean --onefile --windowed --uac-admin ^
   --name "Installateur The Golden Clean" ^
+  --icon "assets\app_icon.ico" ^
   --add-data "dist\The Golden Clean;_app_payload" installer.py
 if errorlevel 1 goto :fail
 

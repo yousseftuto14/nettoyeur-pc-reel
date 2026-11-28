@@ -11,7 +11,7 @@ from pathlib import Path
 
 APP_NAME = "The Golden Clean"
 APP_TAGLINE = "The Golden Clean"
-VERSION = "4.6.0"
+VERSION = "4.7.0"
 AUTHOR = "Youssef"
 
 # Dépôt GitHub hébergeant les Releases de la version PC.
@@ -47,27 +47,27 @@ def ensure_app_dirs() -> None:
 # ---------------------------------------------------------------------------
 # Thème / interface
 # ---------------------------------------------------------------------------
-APPEARANCE = "dark"
-COLOR_THEME = "blue"
+APPEARANCE = "light"
+COLOR_THEME = "blue"  # thème de base CustomTkinter ; palette TGC appliquée ci-dessous
 
-# Palette "Aurore" : mauve profond, vert menthe, cyan lacté — fond type Samsung.
+# Palette "Or / Clair" : or premium, ivoire et accents doux.
 COLORS = {
-    "accent": "#C39BFF",          # mauve / violet lumineux
-    "accent_hover": "#A97BFF",
-    "green": "#6BF0B4",           # vert menthe
-    "purple": "#E0B8FF",
-    "pink": "#FF9BCB",
-    "orange": "#FFCC7A",
-    "danger": "#FF7A93",
-    "danger_hover": "#E85D78",
-    "warning": "#FFCC7A",
-    "info": "#8FB8FF",
-    "bg": "#090713",             # violet nuit très profond
-    "panel": "#15102A",
-    "panel_light": "#1F1838",
-    "border": "#382B5C",
-    "text": "#F5F0FF",
-    "text_muted": "#A99CC6",
+    "accent": "#B78000",          # or profond
+    "accent_hover": "#966600",
+    "green": "#4F9E86",           # vert sauge
+    "purple": "#C8A227",          # doré
+    "pink": "#D98C5F",            # cuivre doux
+    "orange": "#D99A2B",
+    "danger": "#C0554F",
+    "danger_hover": "#A63F3A",
+    "warning": "#D99A2B",
+    "info": "#B08A3E",
+    "bg": "#FAF6EA",             # ivoire clair
+    "panel": "#FFFFFF",
+    "panel_light": "#F5EDD8",
+    "border": "#E3D3A8",
+    "text": "#3A2E10",
+    "text_muted": "#8C7A55",
 }
 
 # ---------------------------------------------------------------------------

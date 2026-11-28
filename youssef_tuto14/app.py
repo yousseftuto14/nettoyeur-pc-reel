@@ -5,6 +5,7 @@ from __future__ import annotations
 import csv
 import json
 import queue
+import sys
 import threading
 from datetime import datetime
 from pathlib import Path
@@ -20,7 +21,9 @@ from . import (
 )
 from .config import COLORS
 from . import modernui
-from .modernui import ModernList, NetworkCard, StatCard, schedule_paint, shade
+from .modernui import (
+    ModernList, NetworkCard, StatCard, schedule_paint, shade, tint,
+)
 from .utils import log
 from .version import APP_TAGLINE, AUTHOR, VERSION
 
@@ -30,6 +33,13 @@ FONT_H3 = ("Segoe UI", 13, "bold")
 FONT_BODY = ("Segoe UI", 12)
 FONT_SMALL = ("Segoe UI", 10)
 FONT_MONO = ("Cascadia Mono", 11)
+
+
+def _asset_path(relative: str) -> Path:
+    """Chemin vers une ressource embarquée (PyInstaller) ou source (développement)."""
+    base = Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parent.parent))
+    return base / relative
+
 
 NAV = [
     ("monitoring", "01", "MONITORING"),
@@ -107,6 +117,12 @@ class TheGoldenCleanApp(ctk.CTk):
         self.title(f"{config.APP_NAME}  {VERSION}")
         self.geometry("1420x900")
         self.minsize(1120, 720)
+        icon_path = _asset_path("assets/app_icon.ico")
+        if icon_path.exists():
+            try:
+                self.iconbitmap(str(icon_path))
+            except Exception:
+                pass
         self.grid_columnconfigure(1, weight=1)
         self.grid_rowconfigure(0, weight=1)
 
@@ -203,8 +219,8 @@ class TheGoldenCleanApp(ctk.CTk):
 
         mark = ctk.CTkFrame(
             sidebar, width=58, height=58, corner_radius=16,
-            fg_color=shade(COLORS["accent"], 0.12),
-            border_width=1, border_color=shade(COLORS["accent"], 0.55),
+            fg_color=tint(COLORS["accent"], 0.12),
+            border_width=1, border_color=tint(COLORS["accent"], 0.55),
         )
         mark.pack(pady=(26, 12))
         ctk.CTkLabel(
@@ -218,7 +234,7 @@ class TheGoldenCleanApp(ctk.CTk):
         ).pack()
         ctk.CTkLabel(
             sidebar, text=APP_TAGLINE, font=("Cascadia Mono", 10),
-            text_color=shade(COLORS["accent"], 0.8),
+            text_color=tint(COLORS["accent"], 0.8),
         ).pack(pady=(2, 2))
         ctk.CTkLabel(
             sidebar, text=f"BUILD {VERSION} / GEEK EDITION", font=("Cascadia Mono", 9),
@@ -291,7 +307,7 @@ class TheGoldenCleanApp(ctk.CTk):
         ctk.CTkLabel(
             root,
             text="SYSTÈME PROTÉGÉ  ·  aucun fichier Windows, antivirus ou pare-feu modifié",
-            font=FONT_SMALL, text_color=shade(COLORS["green"], 0.85), anchor="w",
+            font=FONT_SMALL, text_color=tint(COLORS["green"], 0.85), anchor="w",
         ).grid(row=1, column=0, sticky="ew", padx=28, pady=(0, 8))
 
         holder = ctk.CTkFrame(root, fg_color="transparent")
@@ -333,7 +349,7 @@ class TheGoldenCleanApp(ctk.CTk):
         self.header_title.configure(text=titles.get(key, key))
         for name, button in self.nav_buttons.items():
             button.configure(
-                fg_color=shade(COLORS["accent"], 0.13) if name == key else "transparent",
+                fg_color=tint(COLORS["accent"], 0.13) if name == key else "transparent",
                 text_color=COLORS["accent"] if name == key else COLORS["text_muted"],
             )
         if key == "processes":
@@ -424,9 +440,9 @@ class TheGoldenCleanApp(ctk.CTk):
         ):
             ctk.CTkButton(
                 actions, text=text, height=38, font=FONT_BODY, anchor="w",
-                fg_color=shade(color, 0.16), hover_color=shade(color, 0.32),
+                fg_color=tint(color, 0.16), hover_color=tint(color, 0.32),
                 text_color=color, border_width=1,
-                border_color=shade(color, 0.4), command=command,
+                border_color=tint(color, 0.4), command=command,
             ).pack(fill="x", padx=14, pady=4)
 
         ctk.CTkLabel(
@@ -464,7 +480,7 @@ class TheGoldenCleanApp(ctk.CTk):
             )
             self.live.configure(
                 text="● LIVE",
-                text_color=COLORS["green"] if self.poll_count % 2 == 0 else shade(COLORS["green"], 0.6),
+                text_color=COLORS["green"] if self.poll_count % 2 == 0 else tint(COLORS["green"], 0.6),
             )
 
             if (
@@ -543,8 +559,8 @@ class TheGoldenCleanApp(ctk.CTk):
         ):
             ctk.CTkButton(
                 actions, text=text, height=30, font=FONT_SMALL,
-                fg_color=shade(color, 0.15), hover_color=shade(color, 0.3),
-                text_color=color, border_width=1, border_color=shade(color, 0.35),
+                fg_color=tint(color, 0.15), hover_color=tint(color, 0.3),
+                text_color=color, border_width=1, border_color=tint(color, 0.35),
                 command=command,
             ).pack(side="left", padx=(0, 6))
 
@@ -734,7 +750,7 @@ class TheGoldenCleanApp(ctk.CTk):
                 ).pack(side="left", padx=12, pady=8)
                 ctk.CTkButton(
                     row, text="RETIRER", width=70, height=24, font=FONT_SMALL,
-                    fg_color=shade(COLORS["danger"], 0.2),
+                    fg_color=tint(COLORS["danger"], 0.2),
                     text_color=COLORS["danger"],
                     command=lambda item=name: (protection.remove(item), rebuild()),
                 ).pack(side="right", padx=8)
@@ -773,8 +789,8 @@ class TheGoldenCleanApp(ctk.CTk):
             ).pack(side="left", padx=(0, 6))
         ctk.CTkButton(
             controls, text="TOUT NETTOYER (SÛR)", height=28, font=FONT_SMALL,
-            fg_color=shade(COLORS["accent"], 0.18), text_color=COLORS["accent"],
-            border_width=1, border_color=shade(COLORS["accent"], 0.45),
+            fg_color=tint(COLORS["accent"], 0.18), text_color=COLORS["accent"],
+            border_width=1, border_color=tint(COLORS["accent"], 0.45),
             command=self._quick_full_clean,
         ).pack(side="right")
 
@@ -802,7 +818,7 @@ class TheGoldenCleanApp(ctk.CTk):
         self.clean_progress.pack(fill="x", padx=16, pady=(10, 6))
         ctk.CTkButton(
             right, text="NETTOYER LA SÉLECTION", height=42, font=FONT_BODY,
-            fg_color=COLORS["accent"], hover_color=shade(COLORS["accent"], 0.8),
+            fg_color=COLORS["accent"], hover_color=tint(COLORS["accent"], 0.8),
             text_color=COLORS["bg"], command=self._clean_selected,
         ).pack(fill="x", padx=16, pady=(8, 4))
         ctk.CTkButton(
@@ -844,7 +860,7 @@ class TheGoldenCleanApp(ctk.CTk):
             ctk.CTkCheckBox(
                 top, text="", variable=variable, width=22,
                 checkbox_width=18, checkbox_height=18,
-                fg_color=COLORS["accent"], hover_color=shade(COLORS["accent"], 0.7),
+                fg_color=COLORS["accent"], hover_color=tint(COLORS["accent"], 0.7),
             ).pack(side="left")
             color = CATEGORY_COLORS.get(task.category, COLORS["accent"])
             ctk.CTkLabel(
@@ -1104,13 +1120,13 @@ class TheGoldenCleanApp(ctk.CTk):
             if key == "active":
                 ctk.CTkButton(
                     toolbar, text="DÉSACTIVER", height=30, font=FONT_SMALL,
-                    fg_color=shade(COLORS["danger"], 0.2), text_color=COLORS["danger"],
+                    fg_color=tint(COLORS["danger"], 0.2), text_color=COLORS["danger"],
                     command=self._disable_startup,
                 ).pack(side="left", padx=(0, 6))
             else:
                 ctk.CTkButton(
                     toolbar, text="RESTAURER", height=30, font=FONT_SMALL,
-                    fg_color=shade(COLORS["green"], 0.2), text_color=COLORS["green"],
+                    fg_color=tint(COLORS["green"], 0.2), text_color=COLORS["green"],
                     command=self._restore_startup,
                 ).pack(side="left", padx=(0, 6))
             ctk.CTkButton(
@@ -1213,8 +1229,8 @@ class TheGoldenCleanApp(ctk.CTk):
         ):
             ctk.CTkButton(
                 toolbar, text=text, height=32, font=FONT_SMALL,
-                fg_color=shade(color, 0.16), text_color=color,
-                border_width=1, border_color=shade(color, 0.4), command=command,
+                fg_color=tint(color, 0.16), text_color=color,
+                border_width=1, border_color=tint(color, 0.4), command=command,
             ).pack(side="left", padx=(0, 8))
         for text, command in (
             ("OUVRIR", self._open_selected_file),
@@ -1401,14 +1417,14 @@ class TheGoldenCleanApp(ctk.CTk):
         ).pack(side="left", padx=(0, 8))
         ctk.CTkButton(
             actions, text="PRESET CPU + RAM", height=38, font=FONT_BODY,
-            fg_color=shade(COLORS["green"], 0.16), text_color=COLORS["green"],
-            border_width=1, border_color=shade(COLORS["green"], 0.4),
+            fg_color=tint(COLORS["green"], 0.16), text_color=COLORS["green"],
+            border_width=1, border_color=tint(COLORS["green"], 0.4),
             command=lambda: self.widget_manager.create({"metrics": ["cpu", "ram"]}),
         ).pack(side="left", padx=(0, 8))
         ctk.CTkButton(
             actions, text="PRESET TOUT", height=38, font=FONT_BODY,
-            fg_color=shade(COLORS["purple"], 0.16), text_color=COLORS["purple"],
-            border_width=1, border_color=shade(COLORS["purple"], 0.4),
+            fg_color=tint(COLORS["purple"], 0.16), text_color=COLORS["purple"],
+            border_width=1, border_color=tint(COLORS["purple"], 0.4),
             command=lambda: self.widget_manager.create(
                 {
                     "metrics": ["cpu", "ram", "gpu", "net", "disk"],
@@ -1420,8 +1436,8 @@ class TheGoldenCleanApp(ctk.CTk):
         ).pack(side="left", padx=(0, 8))
         ctk.CTkButton(
             actions, text="PLEIN ÉCRAN", height=38, font=FONT_BODY,
-            fg_color=shade(COLORS["pink"], 0.16), text_color=COLORS["pink"],
-            border_width=1, border_color=shade(COLORS["pink"], 0.4),
+            fg_color=tint(COLORS["pink"], 0.16), text_color=COLORS["pink"],
+            border_width=1, border_color=tint(COLORS["pink"], 0.4),
             command=lambda: self.widget_manager.create(
                 {
                     "metrics": ["cpu", "ram", "gpu", "net", "disk"],
@@ -1490,7 +1506,7 @@ class TheGoldenCleanApp(ctk.CTk):
             ):
                 ctk.CTkButton(
                     actions, text=text, height=24, font=FONT_SMALL,
-                    fg_color=shade(color, 0.14), text_color=color,
+                    fg_color=tint(color, 0.14), text_color=color,
                     command=lambda item=widget_id, act=action: self._widget_action(item, act),
                 ).pack(side="left", padx=(0, 5))
 
@@ -1655,7 +1671,7 @@ class TheGoldenCleanApp(ctk.CTk):
         ).pack(side="left", padx=(0, 8))
         ctk.CTkButton(
             actions, text="ANALYSER LES DOUBLONS", font=FONT_SMALL,
-            fg_color=shade(COLORS["green"], 0.18), hover_color=shade(COLORS["green"], 0.30),
+            fg_color=tint(COLORS["green"], 0.18), hover_color=tint(COLORS["green"], 0.30),
             text_color=COLORS["green"], height=34, corner_radius=12,
             command=self._scan_duplicates,
         ).pack(side="left", padx=(0, 8))
@@ -1702,8 +1718,8 @@ class TheGoldenCleanApp(ctk.CTk):
         self.duplicate_stop_button.pack(side="left", padx=(0, 8))
         self.duplicate_recycle_button = ctk.CTkButton(
             dup_actions, text="→ CORBEILLE (DOUBLONS)", font=FONT_SMALL, height=30,
-            fg_color=shade(COLORS["danger"], 0.18), border_width=1,
-            border_color=shade(COLORS["danger"], 0.45), text_color=COLORS["danger"],
+            fg_color=tint(COLORS["danger"], 0.18), border_width=1,
+            border_color=tint(COLORS["danger"], 0.45), text_color=COLORS["danger"],
             command=self._recycle_duplicates,
         )
         self.duplicate_recycle_button.pack(side="left")
@@ -2066,7 +2082,7 @@ class TheGoldenCleanApp(ctk.CTk):
         ).pack()
         ctk.CTkLabel(
             card, text=APP_TAGLINE, font=("Cascadia Mono", 12),
-            text_color=shade(COLORS["accent"], 0.8),
+            text_color=tint(COLORS["accent"], 0.8),
         ).pack(pady=(2, 4))
         ctk.CTkLabel(
             card, text=f"BUILD {VERSION}  ·  GEEK EDITION", font=("Cascadia Mono", 10),
