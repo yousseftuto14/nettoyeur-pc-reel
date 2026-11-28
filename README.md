@@ -4,6 +4,8 @@
 
 > 💡 *« Construire des outils utiles, apprendre en public et grandir avec la communauté. »*
 
+🌐 **Site personnel :** [yousseftuto14.github.io](https://yousseftuto14.github.io/)
+
 ## 🧭 À propos
 
 - 🧠 Passionné d'informatique : j'aime comprendre comment les choses fonctionnent, puis les améliorer.
@@ -143,7 +145,7 @@ YoussefTuto14/
 
 ---
 
-📫 **Contact :** [yousseftuto14@gmail.com](mailto:yousseftuto14@gmail.com) · [GitHub @yousseftuto14](https://github.com/yousseftuto14)
+📫 **Contact :** [yousseftuto14@gmail.com](mailto:yousseftuto14@gmail.com) · [GitHub @yousseftuto14](https://github.com/yousseftuto14) · [Site personnel](https://yousseftuto14.github.io/)
 
 ## 👤 Auteur
 
