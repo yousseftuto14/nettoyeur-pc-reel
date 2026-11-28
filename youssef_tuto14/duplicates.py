@@ -11,6 +11,7 @@ import hashlib
 import os
 import re
 import threading
+import time
 import unicodedata
 from collections import defaultdict
 from difflib import SequenceMatcher
@@ -25,6 +26,9 @@ MIN_FILE_SIZE = 4 * 1024                 # 4 Ko
 MAX_FILE_SIZE = 512 * 1024 * 1024        # 512 Mo
 DEFAULT_FUZZY_SCORE = 0.86               # seuil de similarité de nom
 MAX_FUZZY_FILES = 4000                   # borne haute du comparaison par paires
+MAX_HASH_FILES = 20000                   # garde-fou : nombre max de fichiers à hacher
+MAX_SCAN_SECONDS = 90                    # garde-fou : durée max d'un scan (secondes)
+MAX_FUZZY_COMPARISONS = 300000           # garde-fou : nombre max de comparaisons de noms
 PUBLIC_FOLDER_NAMES = (
     "Downloads", "Documents", "Desktop", "Pictures", "Movies", "Music",
 )
@@ -118,32 +122,43 @@ def hash_file(path: str | Path, cancel_event: threading.Event | None = None) -> 
 
 
 def scan_duplicates(
-    max_groups: int = 40, cancel_event: threading.Event | None = None
+    max_groups: int = 40,
+    cancel_event: threading.Event | None = None,
+    progress=None,
 ) -> list[dict]:
     """Trouve les doublons par taille puis SHA-256.
 
     Retourne une liste de groupes ``{"hash", "size", "count", "paths"}``
     triés par espace récupérable décroissant, limitée à ``max_groups``.
     ``cancel_event`` permet d'interrompre proprement un scan lancé dans un
-    thread ; les groupes déjà calculés sont alors retournés.
+    thread ; les groupes déjà calculés sont alors retournés. ``progress``
+    reçoit ``(done, total, message)`` pour afficher une progression réelle.
+
+    Garde-fous anti-blocage : nombre de fichiers hachés, durée maximale et
+    annulation vérifiés à chaque étape. Un scan tronqué est honnêtement
+    signalé dans le log et laisse les groupes déjà trouvés utilisables.
     """
     limit = max(1, int(max_groups))
+    deadline = time.monotonic() + MAX_SCAN_SECONDS
     roots = public_roots()
     if not roots:
         log("Scan doublons : aucun dossier public sûr disponible.")
         return []
+
+    def _stop() -> bool:
+        return _cancelled(cancel_event) or time.monotonic() >= deadline
 
     by_size: dict[int, list[Path]] = defaultdict(list)
     scanned = 0
     total_bytes = 0
 
     for root in roots:
-        if _cancelled(cancel_event):
+        if _stop():
             break
         for current, directories, files in os.walk(
             root, topdown=True, followlinks=False, onerror=lambda _exc: None
         ):
-            if _cancelled(cancel_event):
+            if _stop():
                 break
             current_path = Path(current)
             # On élague les liens/jonctions et les dossiers techniques : jamais
@@ -156,7 +171,7 @@ def scan_duplicates(
                 and utils.is_path_safe(current_path / name)
             ]
             for name in files:
-                if _cancelled(cancel_event):
+                if _stop() or scanned >= MAX_HASH_FILES:
                     break
                 if name.startswith("."):
                     continue
@@ -172,20 +187,27 @@ def scan_duplicates(
                 scanned += 1
                 total_bytes += size
                 by_size[size].append(full)
+                if progress and scanned % 100 == 0:
+                    progress(scanned, MAX_HASH_FILES, "Collecte des fichiers publics")
 
     hashed: dict[tuple[int, str], list[str]] = defaultdict(list)
-    if not _cancelled(cancel_event):
+    candidates_total = sum(len(items) for items in by_size.values() if len(items) > 1)
+    hashed_count = 0
+    if not _stop():
         for size, candidates in by_size.items():
             if len(candidates) < 2:
                 continue
-            if _cancelled(cancel_event):
+            if _stop() or hashed_count >= MAX_HASH_FILES:
                 break
             for path in candidates:
-                if _cancelled(cancel_event):
+                if _stop() or hashed_count >= MAX_HASH_FILES:
                     break
                 digest = _sha256(path, cancel_event)
+                hashed_count += 1
                 if digest:
                     hashed[(size, digest)].append(str(path))
+                if progress and hashed_count % 25 == 0:
+                    progress(hashed_count, candidates_total or 1, "Calcul des empreintes SHA-256")
 
     groups = [
         {"mode": "hash", "hash": digest, "size": size,
@@ -198,11 +220,18 @@ def scan_duplicates(
         key=lambda group: (group["size"] * (group["count"] - 1), group["size"]),
         reverse=True,
     )
-    state = "annulé" if _cancelled(cancel_event) else "terminé"
+    if _cancelled(cancel_event):
+        state = "annulé"
+    elif time.monotonic() >= deadline or scanned >= MAX_HASH_FILES:
+        state = f"tronqué (garde-fou {MAX_HASH_FILES} fichiers / {MAX_SCAN_SECONDS}s)"
+    else:
+        state = "terminé"
     log(
         f"Scan doublons {state} : {scanned} fichiers, "
         f"{utils.format_size(total_bytes)} analysés, {len(groups)} groupes."
     )
+    if progress:
+        progress(hashed_count or scanned, candidates_total or scanned or 1, f"Scan {state}")
     return groups[:limit]
 
 
@@ -286,10 +315,17 @@ def scan_fuzzy_duplicates(
     except (TypeError, ValueError):
         threshold = DEFAULT_FUZZY_SCORE
     limit = max(1, int(max_groups))
+    deadline = time.monotonic() + MAX_SCAN_SECONDS
+
+    def _stop() -> bool:
+        return _cancelled(cancel_event) or time.monotonic() >= deadline
+
     files: list[dict] = []
     for root in public_roots():
+        if _stop():
+            break
         files.extend(_fuzzy_files(root, cancel_event, progress))
-        if _cancelled(cancel_event):
+        if _stop():
             break
     files.sort(key=lambda item: item["path"])
     files = files[:MAX_FUZZY_FILES]
@@ -313,13 +349,18 @@ def scan_fuzzy_duplicates(
 
     compared = 0
     total = sum(len(group) * (len(group) - 1) // 2 for group in by_extension.values())
+    truncated = False
     for indices in by_extension.values():
         for offset, left_index in enumerate(indices):
-            if _cancelled(cancel_event):
+            if _stop() or compared >= MAX_FUZZY_COMPARISONS:
+                truncated = True
                 break
             left = files[left_index]
             normalized_left = left["normalized"]
             for right_index in indices[offset + 1:]:
+                if _stop() or compared >= MAX_FUZZY_COMPARISONS:
+                    truncated = True
+                    break
                 right = files[right_index]
                 normalized_right = right["normalized"]
                 # Garde de coût : une similarité > 0.86 implique des longueurs
@@ -335,6 +376,8 @@ def scan_fuzzy_duplicates(
                         parent[second_root] = first_root
             if progress and compared % 500 == 0:
                 progress(min(compared, total) or compared, total or 1, "Comparaison des noms")
+        if truncated:
+            break
 
     clusters: dict[int, list[int]] = defaultdict(list)
     for index in range(len(files)):
@@ -372,9 +415,16 @@ def scan_fuzzy_duplicates(
         key=lambda group: (group["score"], group["size"] * (group["count"] - 1)),
         reverse=True,
     )
-    state = "annulé" if _cancelled(cancel_event) else "terminé"
+    if _cancelled(cancel_event):
+        state = "annulé"
+    elif truncated:
+        state = f"tronqué (garde-fou {MAX_FUZZY_COMPARISONS} comparaisons / {MAX_SCAN_SECONDS}s)"
+    else:
+        state = "terminé"
     log(
         f"Scan doublons flous {state} : {len(files)} fichiers, "
         f"{compared} paires comparées, seuil {threshold:.2f}, {len(groups)} groupes."
     )
+    if progress:
+        progress(compared, total or compared or 1, f"Scan flou {state}")
     return groups[:limit]
