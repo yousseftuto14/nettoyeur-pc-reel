@@ -13,12 +13,12 @@
 
 ## ⬇️ Téléchargement
 
-La dernière version stable est la **v5.8.0** :
+La dernière version stable est la **v5.9.0** :
 
-- [Télécharger `TheGoldenClean-Setup-5.8.0.exe`](https://github.com/yousseftuto14/nettoyeur-pc-reel/releases/download/v5.8.0/TheGoldenClean-Setup-5.8.0.exe) — 66,5 Mo.
-- [Voir toutes les versions](https://github.com/yousseftuto14/nettoyeur-pc-reel/releases)
+- [Télécharger `TheGoldenClean-Setup-5.9.0.exe`](https://github.com/yousseftuto14/the-golden-clean/releases/download/v5.9.0/TheGoldenClean-Setup-5.9.0.exe) — 66,6 Mo.
+- [Voir toutes les versions](https://github.com/yousseftuto14/the-golden-clean/releases)
 
-La v5.8.0 ajoute la corbeille locale, la carte de chaleur bornée, l'historique des réglages, les statistiques horaires, l'arborescence chargée à la demande et une mise à jour automatique stabilisée.
+La v5.9.0 ajoute la corbeille locale, la carte de chaleur bornée, l'historique des réglages, les statistiques horaires, l'arborescence chargée à la demande et une mise à jour automatique stabilisée.
 
 > Windows peut afficher un avertissement SmartScreen pour un exécutable non signé. Vérifiez toujours la taille du fichier et la page GitHub Releases officielle.
 
