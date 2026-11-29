@@ -1,4 +1,4 @@
-"""Smoke tests 5.8.0 — suggestions, compact, étiquettes, voix, assistant MAJ.
+"""Smoke tests 5.9.0 — suggestions, compact, étiquettes, voix, assistant MAJ.
 
 Aucun réseau réel : ``urlopen`` est remplacé par une réponse en mémoire et la
 reconnaissance vocale est simulée. Aucun fichier utilisateur réel : APPDATA est
@@ -80,40 +80,40 @@ DIGEST_A = hashlib.sha256(b"release-a").hexdigest()
 DIGEST_B = hashlib.sha256(b"release-b").hexdigest()
 RELEASES = [
     {
-        "tag": "v5.9.0", "date": "2026-11-20T10:00:00Z",
+        "tag": "v6.0.0", "date": "2026-11-20T10:00:00Z",
         "name": "Installateur The Golden Clean.exe", "size": 1234,
         "sha256": DIGEST_A, "notes": "Notes A",
+        "html_url": "https://github.com/yousseftuto14/the-golden-clean/releases/tag/v6.0.0",
+        "download_url": (
+            "https://github.com/yousseftuto14/the-golden-clean/releases/download/"
+            "v6.0.0/Installateur%20The%20Golden%20Clean.exe"
+        ),
+    },
+    {
+        "tag": "v5.9.0", "date": "2026-10-01T10:00:00Z",
+        "name": "Installateur The Golden Clean.exe", "size": 4321,
+        "sha256": DIGEST_B, "notes": "Notes B",
         "html_url": "https://github.com/yousseftuto14/the-golden-clean/releases/tag/v5.9.0",
         "download_url": (
             "https://github.com/yousseftuto14/the-golden-clean/releases/download/"
             "v5.9.0/Installateur%20The%20Golden%20Clean.exe"
         ),
     },
-    {
-        "tag": "v5.8.0", "date": "2026-10-01T10:00:00Z",
-        "name": "Installateur The Golden Clean.exe", "size": 4321,
-        "sha256": DIGEST_B, "notes": "Notes B",
-        "html_url": "https://github.com/yousseftuto14/the-golden-clean/releases/tag/v5.8.0",
-        "download_url": (
-            "https://github.com/yousseftuto14/the-golden-clean/releases/download/"
-            "v5.8.0/Installateur%20The%20Golden%20Clean.exe"
-        ),
-    },
 ]
 
 # ---------------------------------------------------------------------------
-section("1. Version 5.8.0 et identifiants techniques inchangés")
-check("config.VERSION", config.VERSION == "5.8.0", config.VERSION)
-check("version.VERSION", version.VERSION == "5.8.0", version.VERSION)
-check("__version__", __version__ == "5.8.0", __version__)
-check("installer.VERSION", installer.VERSION == "5.8.0", installer.VERSION)
+section("1. Version 5.9.0 et identifiants techniques inchangés")
+check("config.VERSION", config.VERSION == "5.9.0", config.VERSION)
+check("version.VERSION", version.VERSION == "5.9.0", version.VERSION)
+check("__version__", __version__ == "5.9.0", __version__)
+check("installer.VERSION", installer.VERSION == "5.9.0", installer.VERSION)
 check("espace de noms conservé", (ROOT / "youssef_tuto14" / "__init__.py").is_file())
 check("dépôt GitHub conservé", config.GITHUB_REPO == "yousseftuto14/the-golden-clean")
 check("canal stable : AUCUNE bêta dans la config", "beta" not in config.VERSION.lower())
 app_source = (ROOT / "youssef_tuto14" / "app.py").read_text(encoding="utf-8")
-check("exemple Console Dev", "ex. 5.8.0" in app_source)
-check("placeholder Console Dev", 'placeholder_text="5.8.0"' in app_source)
-check("USER_AGENT bumpé", updater.USER_AGENT.endswith("/5.8"), updater.USER_AGENT)
+check("exemple Console Dev", "ex. 5.9.0" in app_source)
+check("placeholder Console Dev", 'placeholder_text="5.9.0"' in app_source)
+check("USER_AGENT bumpé", updater.USER_AGENT.endswith("/5.9"), updater.USER_AGENT)
 check("34 tâches du moteur conservées", len(KNOWN) == 34, str(len(KNOWN)))
 check("whitelist matérielle intacte", all(
     part in config.FORBIDDEN_PATH_PARTS
@@ -236,7 +236,7 @@ fake_size = len(fake_payload)
 fake_digest = hashlib.sha256(fake_payload).hexdigest()
 fake_url = (
     "https://github.com/yousseftuto14/the-golden-clean/releases/download/"
-    "v5.9.0/Installateur%20The%20Golden%20Clean.exe"
+    "v6.0.0/Installateur%20The%20Golden%20Clean.exe"
 )
 
 
@@ -247,8 +247,8 @@ def release_json(**overrides):
     }
     asset.update(overrides.pop("asset", {}))
     data = {
-        "tag_name": "v5.9.0", "draft": False, "prerelease": False,
-        "body": "Notes", "html_url": "https://github.com/yousseftuto14/the-golden-clean/releases/tag/v5.9.0",
+        "tag_name": "v6.0.0", "draft": False, "prerelease": False,
+        "body": "Notes", "html_url": "https://github.com/yousseftuto14/the-golden-clean/releases/tag/v6.0.0",
         "assets": [asset],
     }
     data.update(overrides)
@@ -257,13 +257,13 @@ def release_json(**overrides):
 
 urllib.request.urlopen = lambda request, timeout=None: FakeResponse(release_json())
 stable = updater.check_latest()
-check("release stable acceptée", stable is not None and stable["version"] == "5.9.0")
+check("release stable acceptée", stable is not None and stable["version"] == "6.0.0")
 check("taille réelle", bool(stable) and stable["size"] == fake_size)
 check("SHA-256 réel", bool(stable) and stable["sha256"] == fake_digest)
 for label, override in (
     ("pré-release refusée", {"prerelease": True}),
     ("draft refusé", {"draft": True}),
-    ("bêta refusée", {"tag_name": "v5.9.0-beta.1"}),
+    ("bêta refusée", {"tag_name": "v6.0.0-beta.1"}),
     ("SHA absent refusé", {"asset": {"digest": ""}}),
     ("taille absente refusée", {"asset": {"size": 0}}),
     ("HTTP refusé", {"asset": {"browser_download_url": "http://example.test/a.exe"}}),
@@ -318,7 +318,7 @@ for attribute in (
     "compact_button", "labels_button", "update_assistant_button",
     "update_assistant_boxes",
 ):
-    check(f"widget 5.8.0 : {attribute}", getattr(app, attribute, None) is not None)
+    check(f"widget 5.9.0 : {attribute}", getattr(app, attribute, None) is not None)
 check("suggestion visible", "Suggestions basées sur des données réelles"
       in app.suggestion_box.get("1.0", "end"))
 check("deux suggestions maximum affichées", len(app.suggestion_state["suggestions"]) <= 3)
@@ -326,7 +326,7 @@ check("deux suggestions maximum affichées", len(app.suggestion_state["suggestio
 app._refresh_update_assistant()
 pump(0.15)
 assistant_text = app.update_assistant_boxes[0].get("1.0", "end")
-check("assistant : tag réel", "v5.9.0" in assistant_text)
+check("assistant : tag réel", "v6.0.0" in assistant_text)
 check("assistant : date réelle", "2026-11-20T10:00:00Z" in assistant_text)
 check("assistant : taille réelle", "1.21 Ko" in assistant_text)
 check("assistant : SHA-256 réel", DIGEST_A in assistant_text)

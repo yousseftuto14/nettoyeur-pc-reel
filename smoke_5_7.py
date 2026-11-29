@@ -1,4 +1,4 @@
-"""Smoke tests 5.8.0 — favoris, permissions, dyslexie, comparateur, sons.
+"""Smoke tests 5.9.0 — favoris, permissions, dyslexie, comparateur, sons.
 
 Aucun réseau réel : ``urlopen`` est remplacé par une réponse en mémoire.
 Aucune télémétrie et aucun fichier utilisateur réel : APPDATA est redirigé
@@ -76,16 +76,16 @@ REAL_URLopen = urllib.request.urlopen
 
 
 # ---------------------------------------------------------------------------
-section("1. Version 5.8.0 et identifiants techniques")
-check("config.VERSION", config.VERSION == "5.8.0", config.VERSION)
-check("version.VERSION", version.VERSION == "5.8.0", version.VERSION)
-check("__version__", __version__ == "5.8.0", __version__)
-check("installer.VERSION", installer.VERSION == "5.8.0", installer.VERSION)
+section("1. Version 5.9.0 et identifiants techniques")
+check("config.VERSION", config.VERSION == "5.9.0", config.VERSION)
+check("version.VERSION", version.VERSION == "5.9.0", version.VERSION)
+check("__version__", __version__ == "5.9.0", __version__)
+check("installer.VERSION", installer.VERSION == "5.9.0", installer.VERSION)
 check("namespace conservé", (ROOT / "youssef_tuto14" / "__init__.py").is_file())
 check("dépôt conservé", config.GITHUB_REPO == "yousseftuto14/the-golden-clean")
 app_source = (ROOT / "youssef_tuto14" / "app.py").read_text(encoding="utf-8")
-check("exemple Console Dev", "ex. 5.8.0" in app_source)
-check("placeholder Console Dev", 'placeholder_text="5.8.0"' in app_source)
+check("exemple Console Dev", "ex. 5.9.0" in app_source)
+check("placeholder Console Dev", 'placeholder_text="5.9.0"' in app_source)
 
 
 # ---------------------------------------------------------------------------
@@ -178,25 +178,25 @@ def asset(name: str, size: int, digest: str) -> dict:
         "digest": "sha256:" + digest,
         "browser_download_url": (
             "https://github.com/yousseftuto14/the-golden-clean/releases/download/"
-            "v5.9.0/Installateur%20The%20Golden%20Clean.exe"
+            "v6.0.0/Installateur%20The%20Golden%20Clean.exe"
         ),
     }
 
 
 payload = json.dumps(
     [
-        {"tag_name": "v5.9.0-beta.1", "draft": False, "prerelease": True, "assets": [asset("a.exe", 10, digest_a)]},
+        {"tag_name": "v6.0.0-beta.1", "draft": False, "prerelease": True, "assets": [asset("a.exe", 10, digest_a)]},
         {"tag_name": "v5.10.0", "draft": True, "prerelease": False, "assets": [asset("a.exe", 10, digest_a)]},
         {
-            "tag_name": "v5.9.0", "draft": False, "prerelease": False,
+            "tag_name": "v6.0.0", "draft": False, "prerelease": False,
             "published_at": "2026-11-20T10:00:00Z", "body": "Notes A",
-            "html_url": "https://github.com/yousseftuto14/the-golden-clean/releases/tag/v5.9.0",
+            "html_url": "https://github.com/yousseftuto14/the-golden-clean/releases/tag/v6.0.0",
             "assets": [asset("Installateur The Golden Clean.exe", 1234, digest_a)],
         },
         {
-            "tag_name": "v5.8.0", "draft": False, "prerelease": False,
+            "tag_name": "v5.9.0", "draft": False, "prerelease": False,
             "published_at": "2026-10-01T10:00:00Z", "body": "Notes B",
-            "html_url": "https://github.com/yousseftuto14/the-golden-clean/releases/tag/v5.8.0",
+            "html_url": "https://github.com/yousseftuto14/the-golden-clean/releases/tag/v5.9.0",
             "assets": [asset("Installateur The Golden Clean.exe", 4321, digest_b)],
         },
     ]
@@ -204,7 +204,7 @@ payload = json.dumps(
 urllib.request.urlopen = lambda request, timeout=None: FakeResponse(payload)
 releases = updater.fetch_recent_releases()
 check("deux releases stables", len(releases) == 2, str(len(releases)))
-check("tags réels", [item["tag"] for item in releases] == ["v5.9.0", "v5.8.0"])
+check("tags réels", [item["tag"] for item in releases] == ["v6.0.0", "v5.9.0"])
 check("dates réelles", releases[0]["date"] == "2026-11-20T10:00:00Z")
 check("tailles réelles", releases[0]["size"] == 1234 and releases[1]["size"] == 4321)
 check("SHA-256 réels", releases[0]["sha256"] == digest_a and releases[1]["sha256"] == digest_b)
@@ -219,7 +219,7 @@ fake_size = len(fake_payload)
 fake_digest = hashlib.sha256(fake_payload).hexdigest()
 fake_url = (
     "https://github.com/yousseftuto14/the-golden-clean/releases/download/"
-    "v5.9.0/Installateur%20The%20Golden%20Clean.exe"
+    "v6.0.0/Installateur%20The%20Golden%20Clean.exe"
 )
 
 
@@ -230,8 +230,8 @@ def latest_json(**overrides):
     }
     item.update(overrides.pop("asset", {}))
     data = {
-        "tag_name": "v5.9.0", "draft": False, "prerelease": False,
-        "body": "Notes", "html_url": "https://github.com/yousseftuto14/the-golden-clean/releases/tag/v5.9.0",
+        "tag_name": "v6.0.0", "draft": False, "prerelease": False,
+        "body": "Notes", "html_url": "https://github.com/yousseftuto14/the-golden-clean/releases/tag/v6.0.0",
         "assets": [item],
     }
     data.update(overrides)
@@ -240,7 +240,7 @@ def latest_json(**overrides):
 
 urllib.request.urlopen = lambda request, timeout=None: FakeResponse(latest_json())
 stable = updater.check_latest()
-check("updater stable acceptée", stable is not None and stable["version"] == "5.9.0")
+check("updater stable acceptée", stable is not None and stable["version"] == "6.0.0")
 check("updater taille réelle", bool(stable) and stable["size"] == fake_size)
 check("updater SHA-256 réel", bool(stable) and stable["sha256"] == fake_digest)
 urllib.request.urlopen = lambda request, timeout=None: FakeResponse(latest_json(prerelease=True))
@@ -299,7 +299,7 @@ for attribute in (
     "favorite_count_label", "permission_list", "release_compare_boxes",
     "release_compare_button", "dyslexia_button", "sound_button",
 ):
-    check(f"widget 5.8.0 : {attribute}", getattr(app, attribute, None) is not None)
+    check(f"widget 5.9.0 : {attribute}", getattr(app, attribute, None) is not None)
 
 favorites.replace_all(["temp_user"], known)
 app._toggle_favorite("dns")
@@ -341,7 +341,7 @@ check("sons UI désactivés", settings.get_sound_enabled() is False)
 
 app._finish_release_compare(releases, app.release_compare_generation)
 compare_text = app.release_compare_boxes[0].get("1.0", "end")
-check("comparateur tag affiché", "v5.9.0" in compare_text)
+check("comparateur tag affiché", "v6.0.0" in compare_text)
 check("comparateur SHA affiché", digest_a in compare_text)
 check("comparateur note affichée", "Notes A" in compare_text)
 app._finish_release_compare([], app.release_compare_generation)

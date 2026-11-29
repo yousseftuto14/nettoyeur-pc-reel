@@ -41,6 +41,8 @@ class CleaningResult:
     commands_ok: int = 0
     errors: list[str] = field(default_factory=list)
     details: str = ""
+    cancelled: bool = False
+    irreversible_note: str = ""
 
 
 def get_tasks() -> list[CleaningTask]:
@@ -418,12 +420,21 @@ def estimate_size(task: CleaningTask) -> int:
     return total
 
 
-def _delete_path(path: Path, result: CleaningResult, preserve: bool = False) -> None:
+def _delete_path(
+    path: Path,
+    result: CleaningResult,
+    preserve: bool = False,
+    stop_event=None,
+) -> None:
     """Supprime un fichier ou vide un dossier avec les garde-fou de sécurité.
 
     preserve=True garde le dossier racine de la tâche (les sous-dossiers vides
-    sont, eux, supprimés).
+    sont, eux, supprimés). ``stop_event`` permet un arrêt d'urgence entre deux
+    éléments : jamais au milieu d'une suppression déjà commencée.
     """
+    if stop_event is not None and stop_event.is_set():
+        result.cancelled = True
+        return
     if not utils.is_path_safe(path):
         result.errors.append(f"Refus sécurisé : {path}")
         log(f"Suppression refusée (chemin interdit) : {path}", "SECURITY")
@@ -444,7 +455,15 @@ def _delete_path(path: Path, result: CleaningResult, preserve: bool = False) -> 
                 log(f"Ignoré (verrouillé ou inaccessible) : {path} — {exc}", "DEBUG")
                 return
             for child in children:
-                _delete_path(child, result)
+                if stop_event is not None and stop_event.is_set():
+                    result.cancelled = True
+                    return
+                _delete_path(child, result, stop_event=stop_event)
+                if result.cancelled:
+                    return
+            if stop_event is not None and stop_event.is_set():
+                result.cancelled = True
+                return
             if not preserve:
                 try:
                     path.rmdir()  # supprime le sous-dossier s'il est vide
@@ -467,19 +486,30 @@ def empty_recycle_bin() -> bool:
         return False
 
 
-def clean_task(task: CleaningTask, *, record_history: bool = True) -> CleaningResult:
+def clean_task(
+    task: CleaningTask, *, record_history: bool = True, stop_event=None
+) -> CleaningResult:
     """Exécute une tâche de nettoyage et retourne son résultat.
 
     ``record_history=False`` est utilisé par ``clean_tasks`` pour n'enregistrer
     qu'une seule entrée par opération complète (pas de double comptage).
+    ``stop_event`` autorise un arrêt d'urgence entre deux éléments.
     """
     result = CleaningResult(task_id=task.id, task_name=task.name)
     log(f"Début nettoyage : {task.name}")
 
     for target in _targets_for(task):
-        _delete_path(target, result, preserve=True)
+        if stop_event is not None and stop_event.is_set():
+            result.cancelled = True
+            break
+        _delete_path(target, result, preserve=True, stop_event=stop_event)
+        if result.cancelled:
+            break
 
     for command in task.commands:
+        if stop_event is not None and stop_event.is_set():
+            result.cancelled = True
+            break
         ok, output = utils.run_command(command)
         if ok:
             result.commands_ok += 1
@@ -487,7 +517,7 @@ def clean_task(task: CleaningTask, *, record_history: bool = True) -> CleaningRe
             result.errors.append(f"Commande {' '.join(command)} : {output or 'échec'}")
         log(f"Commande {' '.join(command)} -> {'OK' if ok else 'échec'}", "INFO" if ok else "WARNING")
 
-    if task.recycle_bin:
+    if task.recycle_bin and not result.cancelled:
         if empty_recycle_bin():
             result.commands_ok += 1
             result.details = "Corbeille vidée."
@@ -498,10 +528,17 @@ def clean_task(task: CleaningTask, *, record_history: bool = True) -> CleaningRe
         f"{result.deleted_count} élément(s) supprimé(s), "
         f"{result.skipped_count} ignoré(s) (verrouillés)."
     )
+    if result.cancelled and result.deleted_count:
+        result.irreversible_note = (
+            f"Arrêt d'urgence : {result.deleted_count} élément(s) déjà supprimé(s) "
+            "de façon irréversible ; aucune suppression supplémentaire effectuée."
+        )
+        log(f"Arrêt d'urgence : {task.name} — {result.irreversible_note}", "WARNING")
     log(
         f"Fin nettoyage : {task.name} — "
         f"{utils.format_size(result.freed_bytes)} libérés, "
         f"{result.deleted_count} supprimés, {result.skipped_count} ignorés"
+        + (" — ARRÊT D'URGENCE" if result.cancelled else "")
     )
     if record_history:
         clean_history.record([result], source=f"tache:{task.id}")
@@ -511,16 +548,32 @@ def clean_task(task: CleaningTask, *, record_history: bool = True) -> CleaningRe
 def clean_tasks(
     tasks: list[CleaningTask],
     progress_callback=None,
+    stop_event=None,
 ) -> list[CleaningResult]:
-    """Exécute plusieurs tâches séquentiellement."""
+    """Exécute plusieurs tâches séquentiellement, avec arrêt d'urgence coopératif."""
     results: list[CleaningResult] = []
     total = len(tasks)
     for index, task in enumerate(tasks, start=1):
+        if stop_event is not None and stop_event.is_set():
+            log(f"Arrêt d'urgence : tâche {task.name} non démarrée.")
+            break
         if progress_callback:
             progress_callback(index, total, f"Nettoyage : {task.name}", 0)
-        result = clean_task(task, record_history=False)
+        result = clean_task(task, record_history=False, stop_event=stop_event)
         results.append(result)
         if progress_callback:
             progress_callback(index, total, f"Terminé : {task.name}", index / total)
-    clean_history.record(results, source="nettoyage")
+        if result.cancelled:
+            log(f"Arrêt d'urgence : nettoyage interrompu pendant {task.name}.", "WARNING")
+            break
+    if results:
+        source = "arrêt d'urgence (partiel)" if any(item.cancelled for item in results) else "nettoyage"
+        clean_history.record(results, source=source)
+        if source != "nettoyage":
+            deleted = sum(item.deleted_count for item in results)
+            log(
+                f"Arrêt d'urgence : opération partielle enregistrée — {deleted} élément(s) "
+                "déjà supprimé(s), non restaurables par l'application.",
+                "WARNING",
+            )
     return results

@@ -29,11 +29,12 @@ import customtkinter as ctk
 
 from . import (
     benchmark, cleaner, clean_history, clean_profiles, compact, config, desktop_widgets,
-    dyslexia, duplicates, favorites, file_filters, folder_compare, global_search,
-    html_report, i18n, lan_sync, monitor, notifications, permission_log,
-    preferences_io, processes, protection, recycle_bin, release_signing, session_timer,
-    settings, settings_history, sound, startup, storage, suggestions, task_labels,
-    theme, tree_browser, updater, usb_scan, utils, version_history, voice,
+    dyslexia, duplicates, emergency, favorites, file_filters, folder_compare,
+    global_search, html_report, i18n, lan_sync, module_map, monitor, notifications,
+    offline, permission_log, preferences_io, processes, protection, recycle_bin,
+    release_signing, session_timer, settings, settings_history, settings_repair,
+    sound, startup, storage, suggestions, suggestion_history, task_labels, theme,
+    tree_browser, updater, usb_scan, utils, version_history, voice,
 )
 from .config import COLORS
 from . import modernui
@@ -388,6 +389,7 @@ def _dev_github_token() -> str:
 
 def _dev_http_json(method: str, url: str, token: str, payload: dict | None = None) -> dict:
     """Appel API minimal ; le token ne sort jamais de la mémoire."""
+    offline.require("Console Dev (API GitHub)")
     data = json.dumps(payload).encode("utf-8") if payload is not None else None
     headers = {
         "Authorization": f"Bearer {token}",
@@ -450,6 +452,7 @@ def _dev_parse_progress(line: str, kind: str) -> int | None:
 
 def _dev_upload_asset(url: str, token: str, asset: Path, progress) -> dict:
     """Upload binaire par blocs : pourcentage calculé sur les octets envoyés."""
+    offline.require("Console Dev (upload release)")
     parts = urllib.parse.urlsplit(url)
     target = parts.path + (f"?{parts.query}" if parts.query else "")
     total = asset.stat().st_size
@@ -506,6 +509,7 @@ class TheGoldenCleanApp(ctk.CTk):
         self.dyslexia_mode = settings.get_dyslexia_mode()
         self.sound_enabled = settings.get_sound_enabled()
         self.compact_mode = settings.get_compact_mode()
+        self.offline_mode = settings.get_offline_mode()
         self.performance_mode = settings.get_performance_mode()
         modernui.set_performance_mode(self.performance_mode)
         desktop_widgets.set_performance_mode(self.performance_mode)
@@ -561,10 +565,24 @@ class TheGoldenCleanApp(ctk.CTk):
             [task.id for task in cleaner.get_tasks()]
         )
         self.suggestion_state: dict = {}
+        # 5.9.0 — carte des modules et historique des suggestions (données locales).
+        self.module_map_rows: list[dict] = []
+        self.module_map_query = ctk.StringVar(value="")
+        self.module_map_filter = ctk.StringVar(value="Tous")
+        self.repair_choice = ctk.StringVar(value="")
+        self.repair_backup_choice = ctk.StringVar(value="")
         self.voice_busy = False
         self.voice_status_text = ""
         self.cleaning_running = False
         self.clean_queue: queue.Queue = queue.Queue()
+        # 5.9.0 — arrêt d'urgence : registre d'arrêts, événement de nettoyage et
+        # état explicite. Le bouton reste visible en permanence dans la barre latérale.
+        self.emergency = emergency.EmergencyController()
+        self.emergency_stop_event = threading.Event()
+        self.emergency_active = False
+        self.emergency_generation = 0
+        self.auto_clean_timer: str | None = None
+        self.update_check_timer: str | None = None
         self.selected_process = None
         self.selected_startup = None
         self.selected_disabled = None
@@ -593,6 +611,7 @@ class TheGoldenCleanApp(ctk.CTk):
         self.dashboard_selected: str | None = None
         self._drag_card: str | None = None
         self._ui_ready = False  # évite une reconstruction pendant l'initialisation
+        self._rebuilding = False  # garde : aucun refresh de carte pendant une destruction
         # Mode performance : rendu allégé seulement (jamais le nettoyage/monitoring).
         self.performance_var = ctk.BooleanVar(value=self.performance_mode)
         # Faible encre : simple bascule visuelle, jamais de désactivation du
@@ -675,6 +694,7 @@ class TheGoldenCleanApp(ctk.CTk):
         # Construction complète hors écran, puis une seule apparition.
         self._build_sidebar()
         self._build_content()
+        self._register_emergency_stops()
         if self.dyslexia_mode:
             dyslexia.apply_to(self, force=True)  # avant la première apparition
         if self.compact_mode:
@@ -712,15 +732,23 @@ class TheGoldenCleanApp(ctk.CTk):
         self.widget_manager.restore_all()
         self.after(80, self._poll)
         self.after(80, self._animate)
+        # 5.9.0 — contrôle en lecture seule au démarrage : une corruption est
+        # journalisée et proposée dans Outils, jamais restaurée automatiquement.
+        self.repair_issues = settings_repair.startup_check()
         if settings.should_auto_clean():
-            self.after(4800, self._auto_clean_startup)
+            self.auto_clean_timer = self.after(4800, self._auto_clean_startup)
         # Mise à jour automatique (HTTPS + taille + SHA-256, UAC seulement).
-        self.after(2200, self._check_updates)
+        # Le mode hors ligne bloque ce timer AVANT tout appel réseau.
+        self.update_check_timer = self.after(2200, lambda: self._check_updates(explicit=False))
         log("Interface stabilisée avant affichage (aucune reconstruction de thème).")
 
     def _auto_clean_startup(self) -> None:
+        self.auto_clean_timer = None
+        if self.emergency_active or self.emergency_stop_event.is_set():
+            log("Auto-nettoyage au démarrage annulé par l'arrêt d'urgence.")
+            return
         tasks = [task for task in cleaner.get_tasks() if not task.caution]
-        results = cleaner.clean_tasks(tasks)
+        results = cleaner.clean_tasks(tasks, stop_event=self.emergency_stop_event)
         freed = sum(item.freed_bytes for item in results)
         settings.mark_auto_clean_done()
         log(f"Auto-nettoyage au démarrage : {utils.format_size(freed)} libérés")
@@ -752,6 +780,121 @@ class TheGoldenCleanApp(ctk.CTk):
     def _sound(self, kind: str) -> None:
         """Son court de fin d'opération, silencieux en mode performance."""
         sound.play(kind, performance_mode=self.performance_mode)
+
+    # ==================================================================
+    # 5.9.0 — arrêt d'urgence (bouton permanent de la barre latérale)
+    # ==================================================================
+    TIMER_ATTRIBUTES = (
+        "auto_clean_timer", "update_check_timer", "search_timer",
+        "dev_watch_timer", "_resize_timer", "_log_filter_timer",
+        "settings_history_filter_timer",
+    )
+
+    def _cancel_scheduled_timers(self) -> None:
+        """Annule les tâches planifiées internes non critiques (after())."""
+        for attribute in self.TIMER_ATTRIBUTES:
+            timer = getattr(self, attribute, None)
+            if not timer:
+                continue
+            try:
+                self.after_cancel(timer)
+            except Exception:
+                pass
+            setattr(self, attribute, None)
+
+    def _register_emergency_stops(self) -> None:
+        """Enregistre TOUS les arrêts déjà existants, sans en créer de nouveaux."""
+        for name, callback in (
+            ("doublons", self._cancel_duplicate_scan),
+            ("comparateur", self._cancel_compare),
+            ("benchmark", self._cancel_benchmark),
+            ("usb", self._cancel_usb_scan),
+            ("carte thermique", self._heat_cancel),
+            ("arborescence", self._tree_cancel),
+            ("recherche", self._close_search_popup),
+            ("lan", self._lan_stop),
+        ):
+            self.emergency.register(name, callback)
+
+    def _trigger_emergency(self) -> None:
+        """Arrêt immédiat et cohérent : scans, timers, nettoyage, retour accueil."""
+        if self.emergency_active:
+            messagebox.showinfo(
+                "Arrêt d'urgence", "Arrêt déjà demandé. Réactive les actions pour repartir.",
+                parent=self,
+            )
+            return
+        self.emergency_active = True
+        self.emergency_generation += 1
+        self.emergency_stop_event.set()
+        self._cancel_scheduled_timers()
+        self.session.armed = False  # minuteur : tâche planifiée non critique
+        results = self.emergency.stop_all()
+        self._set_cleaning_enabled(False)
+        self.show_view("monitoring")
+        stopped = sum(1 for ok in results.values() if ok)
+        label = getattr(self, "emergency_status_label", None)
+        if self._alive(label):
+            label.configure(
+                text=(
+                    f"ARRÊT D'URGENCE — {stopped}/{len(results)} opérations arrêtées. "
+                    "Suppressions déjà appliquées : voir NETTOYAGE."
+                )
+            )
+        log(
+            f"Arrêt d'urgence : {stopped}/{len(results)} arrêts, timers annulés, "
+            "retour à l'accueil. Nettoyage interrompu proprement entre deux éléments ; "
+            "toute suppression déjà appliquée reste irréversible et est signalée dans "
+            "le journal et l'interface NETTOYAGE."
+        )
+
+    def _reactivate_after_emergency(self) -> None:
+        """Réactivation explicite : aucun redémarrage automatique d'opération."""
+        if self.cleaning_running:
+            messagebox.showinfo(
+                "Arrêt d'urgence", "Le nettoyage en cours termine : réactive ensuite.",
+                parent=self,
+            )
+            return
+        self.emergency_active = False
+        self.emergency_stop_event.clear()
+        self.emergency.last_results = {}
+        self._set_cleaning_enabled(True)
+        self._refresh_voice_ui()
+        self._refresh_suggestions()
+        label = getattr(self, "emergency_status_label", None)
+        if self._alive(label):
+            label.configure(text="Actions réactivées après arrêt d'urgence.")
+        log("Arrêt d'urgence : actions réactivées explicitement par l'utilisateur.")
+
+    def _set_cleaning_enabled(self, enabled: bool) -> None:
+        """Désactive les actions de nettoyage en attente sans casser les widgets."""
+        for attribute in (
+            "clean_button", "estimate_button", "quick_clean_button",
+            "suggestion_select_button", "suggestion_ignore_button", "voice_button",
+        ):
+            button = getattr(self, attribute, None)
+            if not self._alive(button):
+                continue
+            wanted = "normal" if enabled and not self.cleaning_running else "disabled"
+            button.configure(state=wanted)
+        checkbox = getattr(self, "auto_clean_check", None)
+        if self._alive(checkbox):
+            checkbox.configure(state="normal" if enabled else "disabled")
+        button = getattr(self, "reactivate_button", None)
+        if self._alive(button):
+            button.configure(state="disabled" if enabled else "normal")
+
+    def _network_allowed(self, label: str) -> bool:
+        """Bloque une action réseau locale si le mode hors ligne est actif."""
+        if not offline.guard(label):
+            messagebox.showinfo(
+                "Mode hors ligne",
+                "Mode hors ligne actif : aucune connexion réseau n'a été effectuée.",
+                parent=self,
+            )
+            return False
+        return True
 
     def _on_root_configure(self, event=None) -> None:
         """Suspend les canvas pendant le resize : aucun saccadé visible.
@@ -791,6 +934,10 @@ class TheGoldenCleanApp(ctk.CTk):
             pass
 
     def _on_close(self) -> None:
+        self._cancel_scheduled_timers()
+        if self.emergency_stop_event is not None:
+            self.emergency_stop_event.set()
+        self.emergency.stop_all()
         if self.dev_watch_timer:
             try:
                 self.after_cancel(self.dev_watch_timer)
@@ -897,6 +1044,7 @@ class TheGoldenCleanApp(ctk.CTk):
         """Reconstruit les vues avec la palette active, sans toucher aux canvas en cours."""
         if not self.winfo_exists():
             return
+        self._rebuilding = True
         if (
             self.cleaning_running or self.duplicate_scanning
             or self.benchmark_running or self.usb_scanner.busy()
@@ -904,6 +1052,7 @@ class TheGoldenCleanApp(ctk.CTk):
         ):
             # Garde identique à celle du sélecteur : jamais pendant une opération.
             self._pending_theme_rebuild = True
+            self._rebuilding = False
             return
         self._close_search_popup()
         if self._log_filter_timer:
@@ -953,6 +1102,7 @@ class TheGoldenCleanApp(ctk.CTk):
             compact.apply_to(self, force=True)
         self._apply_kiosk_state()
         self._apply_photo_background()
+        self._rebuilding = False
         self.show_view(self.current_view)
         self.widget_manager.retheme_all()
         if self.assistant_window is not None:
@@ -1016,6 +1166,33 @@ class TheGoldenCleanApp(ctk.CTk):
             )
             button.pack(fill="x", padx=12, pady=2)
             self.nav_buttons[key] = button
+
+        # 5.9.0 — bouton d'urgence TOUJOURS visible, au-dessus de la barre inférieure.
+        self.emergency_button = ctk.CTkButton(
+            sidebar, text=tr("ARRÊT D'URGENCE"), height=44, font=FONT_BUTTON,
+            anchor=rtl_anchor(), fg_color=COLORS["danger"],
+            hover_color=COLORS["danger_hover"], text_color=COLORS["bg"],
+            corner_radius=10, command=self._trigger_emergency,
+        )
+        self.emergency_button.pack(fill="x", padx=12, pady=(14, 2))
+        attach_tooltip(
+            self.emergency_button,
+            "Arrête les scans et le nettoyage en cours, annule les tâches "
+            "planifiées non critiques et revient à l'accueil.",
+        )
+        self.emergency_status_label = ctk.CTkLabel(
+            sidebar, text="Aucun arrêt d'urgence.", font=FONT_TINY_MONO,
+            text_color=COLORS["text_muted"], anchor=rtl_anchor(), justify=rtl_justify(),
+            wraplength=200,
+        )
+        self.emergency_status_label.pack(fill="x", padx=12, pady=(0, 4))
+        self.reactivate_button = ctk.CTkButton(
+            sidebar, text=tr("RÉACTIVER LES ACTIONS"), height=34, font=FONT_SMALL,
+            anchor=rtl_anchor(), fg_color=COLORS["panel_light"], border_width=1,
+            border_color=COLORS["border"], text_color=COLORS["text"],
+            state="disabled", command=self._reactivate_after_emergency,
+        )
+        self.reactivate_button.pack(fill="x", padx=12, pady=(0, 4))
 
         bottom = ctk.CTkFrame(sidebar, fg_color=COLORS["panel"], corner_radius=14)
         bottom.pack(fill="x", padx=12, pady=(0, 16), side="bottom")
@@ -1198,6 +1375,9 @@ class TheGoldenCleanApp(ctk.CTk):
             self._refresh_history()
             self._refresh_filtered_files()
             self._refresh_settings_history_ui()
+            self._refresh_module_map()
+            self._refresh_suggestion_history_ui()
+            self._refresh_repair_ui()
         elif key == "statistics":
             self._refresh_statistics()
         elif key == "about":
@@ -1719,6 +1899,39 @@ class TheGoldenCleanApp(ctk.CTk):
         self.sound_enabled = settings.set_sound_enabled(not self.sound_enabled)
         self._refresh_sound_ui()
         log(f"Sons discrets : {'activés' if self.sound_enabled else 'désactivés'}.")
+
+    def _refresh_offline_ui(self) -> None:
+        """État du mode hors ligne visible en permanence dans À propos."""
+        button = getattr(self, "offline_button", None)
+        if self._alive(button):
+            button.configure(
+                text=(
+                    tr("MODE HORS LIGNE : ON  (clic = OFF)")
+                    if self.offline_mode else tr("MODE HORS LIGNE : OFF  (clic = ON)")
+                ),
+                fg_color=COLORS["accent"] if self.offline_mode else COLORS["panel_light"],
+                text_color=COLORS["bg"] if self.offline_mode else COLORS["text"],
+            )
+        label = getattr(self, "offline_status_label", None)
+        if self._alive(label):
+            label.configure(
+                text=(
+                    "Aucun appel réseau automatique (updater, comparateur, assistant, "
+                    "Console Dev, LAN). Une vérification explicitement demandée "
+                    "affiche un avertissement avant la connexion."
+                    if self.offline_mode else
+                    "Appels réseau automatiques autorisés (updater HTTPS stable, "
+                    "comparateur et assistant). Zéro télémétrie dans tous les cas."
+                )
+            )
+
+    def _toggle_offline_mode(self) -> None:
+        """Bascule persistance du mode hors ligne, sans reconstruction."""
+        self.offline_mode = settings.set_offline_mode(not self.offline_mode)
+        self._refresh_offline_ui()
+        if self.offline_mode:
+            self._cancel_scheduled_timers()
+        log(f"Mode hors ligne : {'activé' if self.offline_mode else 'désactivé'}.")
 
     def _refresh_compact_ui(self) -> None:
         button = getattr(self, "compact_button", None)
@@ -2251,6 +2464,8 @@ class TheGoldenCleanApp(ctk.CTk):
             )
 
     def _lan_start(self) -> None:
+        if not self._network_allowed("serveur LAN local"):
+            return
         if self.lan_server is not None and self.lan_server.running:
             messagebox.showinfo("LAN", "Le serveur local est déjà actif.", parent=self)
             return
@@ -2329,6 +2544,8 @@ class TheGoldenCleanApp(ctk.CTk):
         self._refresh_kiosk_ui()
 
     def _lan_pull(self) -> None:
+        if not self._network_allowed("LAN pull"):
+            return
         peer = self._lan_peer()
         if peer is None:
             return
@@ -2373,6 +2590,8 @@ class TheGoldenCleanApp(ctk.CTk):
         log(f"LAN : pull appliqué depuis {host}:{port} (sauvegarde préalable).")
 
     def _lan_push(self) -> None:
+        if not self._network_allowed("LAN push"):
+            return
         peer = self._lan_peer()
         if peer is None:
             return
@@ -3066,12 +3285,13 @@ class TheGoldenCleanApp(ctk.CTk):
             text_color=COLORS["text"], command=self._open_label_dialog,
         )
         self.labels_button.pack(side="left", padx=(0, 6))
-        ctk.CTkButton(
+        self.quick_clean_button = ctk.CTkButton(
             controls, text="TOUT NETTOYER (SÛR)", height=28, font=FONT_SMALL,
             fg_color=tint(COLORS["accent"], 0.18), text_color=COLORS["accent"],
             border_width=1, border_color=tint(COLORS["accent"], 0.45),
             command=self._quick_full_clean,
-        ).pack(side="right")
+        )
+        self.quick_clean_button.pack(side="right")
 
         # 5.7.0 — favoris : deux actions limitées aux seules tâches étoilées.
         favorite_bar = ctk.CTkFrame(left, fg_color="transparent")
@@ -3121,6 +3341,13 @@ class TheGoldenCleanApp(ctk.CTk):
             text_color=COLORS["accent"], command=self._apply_suggestion_selection,
         )
         self.suggestion_select_button.pack(side="left")
+        self.suggestion_ignore_button = ctk.CTkButton(
+            suggestion_head, text="IGNORER CES SUGGESTIONS", height=28,
+            width=170, font=FONT_SMALL, anchor=rtl_anchor(),
+            fg_color=COLORS["panel"], border_width=1, border_color=COLORS["border"],
+            text_color=COLORS["text_muted"], command=self._ignore_suggestions,
+        )
+        self.suggestion_ignore_button.pack(side="left", padx=(6, 0))
         attach_tooltip(
             self.suggestion_select_button,
             "Coche les cases des tâches suggérées : aucun nettoyage n'est lancé.",
@@ -3154,17 +3381,19 @@ class TheGoldenCleanApp(ctk.CTk):
         )
         self.clean_progress.set(0)
         self.clean_progress.pack(fill="x", padx=16, pady=(10, 6))
-        ctk.CTkButton(
+        self.clean_button = ctk.CTkButton(
             right, text=tr("NETTOYER LA SÉLECTION"), height=42,
             anchor=rtl_anchor(), font=FONT_BODY,
             fg_color=COLORS["accent"], hover_color=tint(COLORS["accent"], 0.8),
             text_color=COLORS["bg"], command=self._clean_selected,
-        ).pack(fill="x", padx=16, pady=(8, 4))
-        ctk.CTkButton(
+        )
+        self.clean_button.pack(fill="x", padx=16, pady=(8, 4))
+        self.estimate_button = ctk.CTkButton(
             right, text="ESTIMER LA TAILLE", height=30, font=FONT_SMALL,
             fg_color=COLORS["panel_light"], hover_color=COLORS["border"],
             command=self._estimate_sizes,
-        ).pack(fill="x", padx=16, pady=(4, 6))
+        )
+        self.estimate_button.pack(fill="x", padx=16, pady=(4, 6))
 
         # 5.8.0 — push-to-talk : une phrase à la fois, jamais d'écoute continue.
         voice_row = ctk.CTkFrame(right, fg_color="transparent")
@@ -3230,12 +3459,13 @@ class TheGoldenCleanApp(ctk.CTk):
         self.auto_clean_var = ctk.BooleanVar(
             value=bool(self.preferences.get("auto_clean", False))
         )
-        ctk.CTkCheckBox(
+        self.auto_clean_check = ctk.CTkCheckBox(
             right, text="NETTOYAGE SÛR AU DÉMARRAGE",
             variable=self.auto_clean_var, font=FONT_SMALL,
             checkbox_width=16, checkbox_height=16,
             fg_color=COLORS["accent"], command=self._toggle_auto_clean,
-        ).pack(anchor="w", padx=16, pady=(0, 8))
+        )
+        self.auto_clean_check.pack(anchor="w", padx=16, pady=(0, 8))
         self.result_box = ctk.CTkTextbox(
             right, font=FONT_MONO, fg_color=COLORS["bg"], text_color=COLORS["text_muted"]
         )
@@ -3386,13 +3616,16 @@ class TheGoldenCleanApp(ctk.CTk):
         box.insert("1.0", "\n".join(lines))
         box.configure(state="disabled")
         button = getattr(self, "suggestion_select_button", None)
-        if self._alive(button):
+        if self._alive(button) and not self.emergency_active:
             button.configure(state="normal" if state["suggestions"] else "disabled")
+        ignore = getattr(self, "suggestion_ignore_button", None)
+        if self._alive(ignore) and not self.emergency_active:
+            ignore.configure(state="normal" if state["suggestions"] else "disabled")
 
     def _apply_suggestion_selection(self) -> None:
         """Coche les suggestions : aucune tâche n'est exécutée ici."""
-        if self.cleaning_running:
-            messagebox.showinfo("Occupé", "Nettoyage en cours : sélection impossible.", parent=self)
+        if self.cleaning_running or self.emergency_active:
+            messagebox.showinfo("Occupé", "Nettoyage ou arrêt d'urgence en cours : sélection impossible.", parent=self)
             return
         items = self.suggestion_state.get("suggestions", [])
         count = 0
@@ -3400,11 +3633,28 @@ class TheGoldenCleanApp(ctk.CTk):
             variable = self.cleaning_vars.get(str(item.get("task_id", "")))
             if variable is not None:
                 variable.set(True)
+                suggestion_history.accept(item)
                 count += 1
         status = getattr(self, "clean_status", None)
         if self._alive(status):
-            status.configure(text=f"{count} suggestion(s) cochée(s) — aucun nettoyage lancé.")
-        log(f"Sélection de {count} suggestion(s) : aucune action automatique.", "DEBUG")
+            status.configure(
+                text=f"{count} suggestion(s) cochée(s) et journalisée(s) — aucun nettoyage lancé."
+            )
+        log(f"Sélection de {count} suggestion(s) : décision journalisée, aucune action automatique.", "DEBUG")
+
+    def _ignore_suggestions(self) -> None:
+        """Enregistre explicitement les suggestions ignorées, sans rien cocher."""
+        if self.emergency_active:
+            return
+        items = self.suggestion_state.get("suggestions", [])
+        for item in items:
+            suggestion_history.ignore(item)
+        status = getattr(self, "clean_status", None)
+        if self._alive(status):
+            status.configure(
+                text=f"{len(items)} suggestion(s) ignorée(s) et journalisée(s) — aucune action."
+            )
+        log(f"{len(items)} suggestion(s) ignorée(s) explicitement (historique local).", "DEBUG")
 
     # ------------------------------------------------------------------
     # 5.8.0 — étiquettes : nom/couleur d'affichage, identifiants inchangés.
@@ -3818,6 +4068,12 @@ class TheGoldenCleanApp(ctk.CTk):
 
     def _quick_full_clean(self) -> None:
         tasks = [task for task in cleaner.get_tasks() if not task.caution]
+        if self.emergency_active:
+            messagebox.showinfo(
+                "Arrêt d'urgence", "Réactive les actions avant de lancer un nettoyage.",
+                parent=self,
+            )
+            return
         if self.cleaning_running:
             messagebox.showinfo("Occupé", "Un nettoyage est déjà en cours.")
             return
@@ -3832,12 +4088,24 @@ class TheGoldenCleanApp(ctk.CTk):
             self._start_cleaning(tasks)
 
     def _estimate_sizes(self) -> None:
+        if self.emergency_active:
+            return
         self.clean_status.configure(text="ESTIMATION…")
         self.update_idletasks()
+        generation = self.emergency_generation
 
         def worker() -> None:
             sizes = {task.id: cleaner.estimate_size(task) for task in cleaner.get_tasks()}
-            self.after(0, lambda: self._apply_estimates(sizes))
+            try:
+                self.after(
+                    0,
+                    lambda: (
+                        self._apply_estimates(sizes)
+                        if generation == self.emergency_generation else None
+                    ),
+                )
+            except Exception:
+                pass  # fenêtre fermée pendant l'estimation : aucun thread orphelin
 
         threading.Thread(target=worker, daemon=True).start()
 
@@ -3850,6 +4118,12 @@ class TheGoldenCleanApp(ctk.CTk):
         self._sound(sound.SOUND_SCAN)
 
     def _clean_selected(self) -> None:
+        if self.emergency_active:
+            messagebox.showinfo(
+                "Arrêt d'urgence", "Réactive les actions avant de lancer un nettoyage.",
+                parent=self,
+            )
+            return
         if self.cleaning_running:
             messagebox.showinfo("Occupé", "Nettoyage déjà en cours.")
             return
@@ -3864,6 +4138,7 @@ class TheGoldenCleanApp(ctk.CTk):
 
     def _start_cleaning(self, tasks: list[cleaner.CleaningTask]) -> None:
         self.cleaning_running = True
+        self.emergency_stop_event.clear()
         self.clean_progress.set(0)
         self.result_box.configure(state="normal")
         self.result_box.delete("1.0", "end")
@@ -3873,15 +4148,19 @@ class TheGoldenCleanApp(ctk.CTk):
             def progress(index, total, text, fraction):
                 self.clean_queue.put(("progress", index, total, text, fraction))
 
-            results = cleaner.clean_tasks(tasks, progress_callback=progress)
+            results = cleaner.clean_tasks(
+                tasks, progress_callback=progress, stop_event=self.emergency_stop_event
+            )
+            cancelled = any(item.cancelled for item in results)
             self.clean_queue.put(
-                ("done", results,
+                ("cancelled" if cancelled else "done", results,
                  sum(item.freed_bytes for item in results),
                  sum(item.deleted_count for item in results),
                  sum(item.skipped_count for item in results))
             )
 
-        threading.Thread(target=worker, daemon=True).start()
+        threading.Thread(target=worker, daemon=True, name="TGC-Cleaning").start()
+        self._set_cleaning_enabled(False)
         self.after(100, self._poll_cleaning)
 
     def _poll_cleaning(self) -> None:
@@ -3892,16 +4171,20 @@ class TheGoldenCleanApp(ctk.CTk):
                     _, index, total, text, fraction = message
                     self.clean_status.configure(text=f"{text.upper()}  {index}/{total}")
                     self.clean_progress.set(fraction)
-                elif message[0] == "done":
+                elif message[0] in ("done", "cancelled"):
                     _, results, freed, deleted, skipped = message
-                    self._show_clean_results(results, freed, deleted, skipped)
                     self.cleaning_running = False
+                    self._show_clean_results(
+                        results, freed, deleted, skipped,
+                        cancelled=(message[0] == "cancelled"),
+                    )
+                    self._set_cleaning_enabled(not self.emergency_active)
                     return
         except queue.Empty:
             pass
         self.after(100, self._poll_cleaning)
 
-    def _show_clean_results(self, results, freed, deleted, skipped) -> None:
+    def _show_clean_results(self, results, freed, deleted, skipped, cancelled: bool = False) -> None:
         self.clean_progress.set(1.0)
         self.clean_status.configure(text="TERMINÉ.")
         lines = [
@@ -3914,20 +4197,40 @@ class TheGoldenCleanApp(ctk.CTk):
             lines.append(f"• {item.task_name}  →  {utils.format_size(item.freed_bytes)}")
             for error in item.errors:
                 lines.append(f"    ! {error}")
+            if getattr(item, "cancelled", False):
+                lines.append("    ! ARRÊT D'URGENCE : tâche interrompue entre deux éléments.")
+            note = str(getattr(item, "irreversible_note", "") or "")
+            if note:
+                lines.append(f"    ! {note}")
         lines += [
             "",
             "------------------------------------------------",
             f"LIBÉRÉ       : {utils.format_size(freed)}",
             f"SUPPRIMÉS    : {deleted}",
             f"IGNORÉS      : {skipped} (verrouillés)",
-            "",
-            "SÉCURITÉ WINDOWS : INTACTE",
         ]
+        if cancelled:
+            total_deleted = sum(int(getattr(item, "deleted_count", 0)) for item in results)
+            lines += [
+                "",
+                "ARRÊT D'URGENCE : opération interrompue après un élément entier, "
+                "jamais en pleine suppression.",
+                (
+                    f"{total_deleted} élément(s) déjà supprimé(s) sont irréversibles : "
+                    "l'application ne peut pas les restaurer."
+                    if total_deleted else
+                    "Aucun élément n'avait encore été supprimé au moment de l'arrêt."
+                ),
+            ]
+        lines += ["", "SÉCURITÉ WINDOWS : INTACTE"]
         self.result_box.configure(state="normal")
         self.result_box.delete("1.0", "end")
         self.result_box.insert("1.0", "\n".join(lines))
         self.result_box.configure(state="disabled")
-        log(f"Nettoyage : {utils.format_size(freed)} libérés")
+        log(
+            f"Nettoyage {'interrompu par arrêt d’urgence' if cancelled else 'terminé'} : "
+            f"{utils.format_size(freed)} libérés, {deleted} supprimés"
+        )
         if self._alive(getattr(self, "freed_chart", None)):
             self.freed_chart.refresh()
         if self._alive(getattr(self, "stats_chart", None)):
@@ -5050,6 +5353,231 @@ class TheGoldenCleanApp(ctk.CTk):
             fg_color=COLORS["accent"], text_color=COLORS["bg"], command=create,
         ).pack(fill="x", padx=40, pady=(22, 20))
 
+    # ==================================================================
+    # 5.9.0 — carte des modules, historique des suggestions, réparation
+    # ==================================================================
+    def _refresh_module_map(self) -> None:
+        """Grille réelle des 34 tâches, avec recherche et filtre."""
+        if getattr(self, "_rebuilding", False):
+            return  # la trace du champ ne doit jamais recréer des cartes pendant un rebuild
+        grid = getattr(self, "module_map_grid", None)
+        if not self._alive(grid):
+            return
+        for child in list(grid.winfo_children()):
+            child.destroy()
+        checked = {
+            task_id: bool(variable.get())
+            for task_id, variable in self.cleaning_vars.items()
+        }
+        rows = module_map.build(checked)
+        filtered = module_map.filter_rows(
+            rows, self.module_map_query.get(), self.module_map_filter.get()
+        )
+        self.module_map_rows = filtered
+        columns = max(1, int(config.MODULE_MAP_COLUMNS))
+        for column in range(columns):
+            grid.grid_columnconfigure(column, weight=1, minsize=180)
+        for index, row in enumerate(filtered):
+            card = ctk.CTkButton(
+                grid,
+                text=(
+                    f"{row['icon']} {row['name']}\n"
+                    f"{row['category']} · {'★' if row['favorite'] else '☆'} · "
+                    f"{'COCHÉE' if row['checked'] else 'DÉCOCHÉE'} · "
+                    f"{row['last_status']}"
+                ),
+                height=64, font=FONT_SMALL, corner_radius=10,
+                anchor="w",
+                fg_color=(
+                    tint(row["label_color"], 0.16)
+                    if row["label_color"] else COLORS["panel_light"]
+                ),
+                hover_color=COLORS["border"], text_color=COLORS["text"],
+                border_width=1,
+                border_color=row["label_color"] or COLORS["border"],
+                command=lambda item=row: self._show_module_details(item),
+            )
+            card.grid(row=index // columns, column=index % columns, sticky="ew", padx=4, pady=4)
+            attach_tooltip(card, module_map.detail_text(row))
+        status = getattr(self, "module_map_status", None)
+        if self._alive(status):
+            status.configure(
+                text=(
+                    f"{len(filtered)} module(s) affiché(s) sur {len(rows)} tâche(s) réelles "
+                    f"· recherche « {self.module_map_query.get()[:40]} » · "
+                    f"filtre {self.module_map_filter.get()} — clique sur une carte pour les détails."
+                )
+            )
+
+    def _show_module_details(self, row: dict) -> None:
+        """Détails factuels d'une carte, jamais l'identifiant technique modifié."""
+        dialog = ctk.CTkToplevel(self)
+        dialog.title(f"Module — {row.get('id', '')}")
+        dialog.geometry("640x480")
+        dialog.transient(self)
+        dialog.grab_set()
+        box = ctk.CTkTextbox(
+            dialog, font=FONT_SMALL, wrap="word", fg_color=COLORS["bg"],
+            text_color=COLORS["text"], border_width=1, border_color=COLORS["border"],
+        )
+        box.pack(fill="both", expand=True, padx=16, pady=(16, 8))
+        box.insert("1.0", module_map.detail_text(row))
+        box.configure(state="disabled")
+        ctk.CTkButton(
+            dialog, text="FERMER", height=34, font=FONT_SMALL,
+            fg_color=COLORS["panel_light"], border_width=1,
+            border_color=COLORS["border"], text_color=COLORS["text"],
+            command=dialog.destroy,
+        ).pack(pady=(0, 16))
+        self.module_map_dialog = dialog
+
+    def _refresh_suggestion_history_ui(self) -> None:
+        box = getattr(self, "suggestion_history_box", None)
+        if not self._alive(box):
+            return
+        entries = suggestion_history.load()
+        lines = [
+            f"{entry['timestamp']} — suggestion {suggestion_history.event_label(entry['event'])} "
+            f": {entry['name']} ({entry['task_id']})"
+            for entry in entries[-40:]
+        ]
+        if not lines:
+            lines.append("Aucune décision enregistrée : accepte ou ignore explicitement une suggestion.")
+        box.configure(state="normal")
+        box.delete("1.0", "end")
+        box.insert("1.0", "\n".join(lines))
+        box.configure(state="disabled")
+
+    def _export_suggestion_history(self, kind: str) -> None:
+        if kind not in ("txt", "json", "csv"):
+            return
+        target = filedialog.asksaveasfilename(
+            parent=self,
+            title=f"Exporter l'historique des suggestions ({kind.upper()})",
+            defaultextension=f".{kind}",
+            initialfile=f"suggestions_the_golden_clean.{kind}",
+            filetypes=((f"Fichiers {kind.upper()}", f"*.{kind}"), ("Tous les fichiers", "*.*")),
+        )
+        if not target:
+            return
+        try:
+            path = suggestion_history.export(target, kind)
+        except Exception as exc:
+            messagebox.showerror("Export", f"Export impossible :\n{exc}", parent=self)
+            return
+        messagebox.showinfo(
+            "Export", f"Historique exporté :\n{path}\n{len(suggestion_history.load())} entrée(s).",
+            parent=self,
+        )
+
+    def _purge_suggestion_history(self) -> None:
+        count = len(suggestion_history.load())
+        if not messagebox.askyesno(
+            "Purge de l'historique",
+            f"{count} décision(s) seront supprimées de suggestion_history.json.\n\n"
+            "L'historique de nettoyage (clean_history.json) n'est PAS touché.\n"
+            "Confirmer la purge ?",
+            parent=self,
+        ):
+            return
+        removed = suggestion_history.purge()
+        self._refresh_suggestion_history_ui()
+        messagebox.showinfo("Purge", f"{removed} décision(s) supprimée(s).", parent=self)
+
+    def _refresh_repair_ui(self) -> None:
+        """Contrôle en lecture seule + sauvegardes locales datées disponibles."""
+        box = getattr(self, "repair_status", None)
+        if not self._alive(box):
+            return
+        self.repair_scan = settings_repair.scan()
+        lines: list[str] = []
+        for item in self.repair_scan:
+            state = (
+                "VALIDE" if item["valid"] and item["exists"]
+                else "CORROMPU" if item["exists"] else "ABSENT"
+            )
+            lines.append(
+                f"{item['key']} — {state}"
+                + (f" ({item['issue']})" if item["issue"] else "")
+                + f" · {len(item['backups'])} sauvegarde(s) datée(s)"
+            )
+        box.configure(state="normal")
+        box.delete("1.0", "end")
+        box.insert("1.0", "\n".join(lines))
+        box.configure(state="disabled")
+        keys = list(settings_repair.FILES)
+        self.repair_file_combo.configure(values=keys)
+        corrupt = [item["key"] for item in self.repair_scan if item["exists"] and not item["valid"]]
+        chosen = self.repair_choice.get()
+        if chosen not in keys:
+            chosen = corrupt[0] if corrupt else keys[0]
+        self.repair_choice.set(chosen)
+        self._on_repair_file_change()
+
+    def _on_repair_file_change(self) -> None:
+        key = self.repair_choice.get()
+        entry = next(
+            (item for item in getattr(self, "repair_scan", []) if item["key"] == key), None
+        )
+        backups = (entry or {}).get("backups", [])
+        labels = [
+            f"{item['folder']} · {item['root']} · {item['bytes']} o"
+            + ("" if item["valid"] else " · COPIE CORROMPUE")
+            for item in backups
+        ]
+        if not labels:
+            labels = ["(aucune sauvegarde)"]
+        self.repair_backup_combo.configure(values=labels)
+        self.repair_backup_choice.set(labels[0])
+        self.repair_backup_data = backups
+        button = getattr(self, "repair_restore_button", None)
+        if self._alive(button):
+            button.configure(state="normal" if backups else "disabled")
+
+    def _restore_settings_backup(self) -> None:
+        key = self.repair_choice.get()
+        selection = self.repair_backup_choice.get()
+        backups = getattr(self, "repair_backup_data", [])
+        if key not in settings_repair.FILES or not backups or selection == "(aucune sauvegarde)":
+            messagebox.showinfo("Réparation", "Aucune sauvegarde valide sélectionnée.", parent=self)
+            return
+        try:
+            index = [
+                f"{item['folder']} · {item['root']} · {item['bytes']} o"
+                + ("" if item["valid"] else " · COPIE CORROMPUE")
+                for item in backups
+            ].index(selection)
+        except ValueError:
+            messagebox.showinfo("Réparation", "Sélection de sauvegarde introuvable.", parent=self)
+            return
+        candidate = backups[index]
+        if not candidate["valid"]:
+            messagebox.showerror("Réparation", "Cette copie est corrompue : restauration refusée.", parent=self)
+            return
+        if not messagebox.askyesno(
+            "Restauration confirmée",
+            f"{key} sera restauré depuis la copie datée {candidate['folder']}.\n\n"
+            "Une sauvegarde de l'état actuel sera créée avant l'écriture.\n"
+            "Aucun réglage valide ne sera écrasé, aucun historique de nettoyage supprimé.\n"
+            "Confirmer ?",
+            parent=self,
+        ):
+            return
+        try:
+            result = settings_repair.repair(key, candidate["path"])
+        except Exception as exc:
+            messagebox.showerror("Réparation", f"Restauration refusée :\n{exc}", parent=self)
+            return
+        self.preferences = settings.load()
+        self._refresh_repair_ui()
+        messagebox.showinfo(
+            "Réparation",
+            f"{key} restauré depuis {result['source']}.\n"
+            f"Sauvegarde préalable : {result['backup_before']['date']}.\n"
+            "Historique de nettoyage intact.",
+            parent=self,
+        )
+
     def _build_tools(self, parent: ctk.CTkFrame) -> None:
         parent.grid_columnconfigure(0, weight=1)
         scroll = ctk.CTkScrollableFrame(parent, fg_color="transparent")
@@ -5111,6 +5639,165 @@ class TheGoldenCleanApp(ctk.CTk):
             border_color=tint(COLORS["green"], 0.45), text_color=COLORS["green"],
             command=self._export_html_report,
         ).pack(side="left", padx=(0, 8))
+
+        # --------------------------------------------------------------
+        # 5.9.0 — carte des 34 modules réels (recherche, filtre, détails).
+        # --------------------------------------------------------------
+        map_card = ctk.CTkFrame(
+            scroll, fg_color=COLORS["panel"], corner_radius=20,
+            border_width=1, border_color=COLORS["border"],
+        )
+        map_card.pack(fill="x", padx=24, pady=12)
+        map_card.grid_columnconfigure(0, weight=1)
+        ctk.CTkLabel(
+            map_card, text=tr("CARTE DES MODULES"), font=FONT_H2,
+            text_color=COLORS["text"], anchor=rtl_anchor(), justify=rtl_justify(),
+        ).grid(row=0, column=0, sticky="w", padx=20, pady=(16, 4))
+        ctk.CTkLabel(
+            map_card,
+            text=(
+                "Tâches réelles de cleaner.get_tasks() : favori, étiquette, case cochée "
+                "et dernier résultat lu dans le journal. Aucune donnée inventée, "
+                "aucun identifiant modifié."
+            ),
+            font=FONT_SMALL, text_color=COLORS["text_muted"],
+            anchor=rtl_anchor(), justify=rtl_justify(), wraplength=880,
+        ).grid(row=1, column=0, sticky="w", padx=20, pady=(0, 8))
+        map_controls = ctk.CTkFrame(map_card, fg_color="transparent")
+        map_controls.grid(row=2, column=0, sticky="ew", padx=20, pady=(0, 8))
+        self.module_map_entry = ctk.CTkEntry(
+            map_controls, textvariable=self.module_map_query, height=32,
+            font=FONT_SMALL, placeholder_text="Rechercher un module", width=240,
+        )
+        self.module_map_entry.pack(side="left", padx=(0, 8))
+        self.module_map_query.trace_add("write", lambda *_args: self._refresh_module_map())
+        ctk.CTkOptionMenu(
+            map_controls, variable=self.module_map_filter,
+            values=("Tous", "Favoris", "Activées", "Désactivées", "Étiquetées"),
+            height=30, font=FONT_SMALL, command=lambda _value: self._refresh_module_map(),
+        ).pack(side="left", padx=(0, 8))
+        ctk.CTkButton(
+            map_controls, text=tr("ACTUALISER"), height=30, font=FONT_SMALL,
+            fg_color=COLORS["panel_light"], border_width=1,
+            border_color=COLORS["border"], text_color=COLORS["text"],
+            command=self._refresh_module_map,
+        ).pack(side="left")
+        # Canvas + scrollbar natifs : la grille ne fait pas grandir le scroll
+        # parent, ce qui évite une récursion CTkScrollbar pendant les rebuilds.
+        map_holder = ctk.CTkFrame(map_card, fg_color="transparent")
+        map_holder.grid(row=3, column=0, sticky="ew", padx=12, pady=(0, 6))
+        map_canvas = tk.Canvas(
+            map_holder, height=300, highlightthickness=0, bd=0, bg=COLORS["bg"]
+        )
+        map_canvas.pack(side="left", fill="both", expand=True)
+        map_scrollbar = tk.Scrollbar(
+            map_holder, orient="vertical", command=map_canvas.yview
+        )
+        map_scrollbar.pack(side="right", fill="y")
+        map_canvas.configure(yscrollcommand=map_scrollbar.set)
+        self.module_map_grid = ctk.CTkFrame(map_canvas, fg_color="transparent")
+        map_canvas.create_window((0, 0), window=self.module_map_grid, anchor="nw")
+        self.module_map_grid.bind(
+            "<Configure>",
+            lambda _event: map_canvas.configure(scrollregion=map_canvas.bbox("all")),
+        )
+        self.module_map_status = ctk.CTkLabel(
+            map_card, text="", font=FONT_SMALL, text_color=COLORS["text_muted"],
+            anchor=rtl_anchor(), justify=rtl_justify(),
+        )
+        self.module_map_status.grid(row=4, column=0, sticky="ew", padx=20, pady=(0, 12))
+
+        # --------------------------------------------------------------
+        # 5.9.0 — historique local des suggestions (export + purge manuelle).
+        # --------------------------------------------------------------
+        history_card = ctk.CTkFrame(
+            scroll, fg_color=COLORS["panel"], corner_radius=20,
+            border_width=1, border_color=COLORS["border"],
+        )
+        history_card.pack(fill="x", padx=24, pady=12)
+        history_card.grid_columnconfigure(0, weight=1)
+        ctk.CTkLabel(
+            history_card, text=tr("HISTORIQUE DES SUGGESTIONS"), font=FONT_H2,
+            text_color=COLORS["text"], anchor=rtl_anchor(), justify=rtl_justify(),
+        ).grid(row=0, column=0, sticky="w", padx=20, pady=(16, 4))
+        ctk.CTkLabel(
+            history_card,
+            text=(
+                "Décisions locales acceptées / ignorées, horodatées dans "
+                "suggestion_history.json. Fichier distinct de clean_history.json. "
+                "Aucune donnée envoyée."
+            ),
+            font=FONT_SMALL, text_color=COLORS["text_muted"],
+            anchor=rtl_anchor(), justify=rtl_justify(), wraplength=880,
+        ).grid(row=1, column=0, sticky="w", padx=20, pady=(0, 8))
+        self.suggestion_history_box = ctk.CTkTextbox(
+            history_card, height=110, font=FONT_SMALL, wrap="word",
+            fg_color=COLORS["bg"], border_width=1, border_color=COLORS["border"],
+        )
+        self.suggestion_history_box.grid(row=2, column=0, sticky="ew", padx=20, pady=(0, 8))
+        self.suggestion_history_box.configure(state="disabled")
+        history_actions = ctk.CTkFrame(history_card, fg_color="transparent")
+        history_actions.grid(row=3, column=0, sticky="ew", padx=20, pady=(0, 12))
+        for kind in ("TXT", "JSON", "CSV"):
+            ctk.CTkButton(
+                history_actions, text=f"{tr('EXPORTER')} {kind}", height=30,
+                font=FONT_SMALL, fg_color=COLORS["panel_light"], border_width=1,
+                border_color=COLORS["border"], text_color=COLORS["text"],
+                command=lambda value=kind.lower(): self._export_suggestion_history(value),
+            ).pack(side="left", padx=(0, 8))
+        ctk.CTkButton(
+            history_actions, text="PURGER L'HISTORIQUE", height=30, font=FONT_SMALL,
+            fg_color=tint(COLORS["danger"], 0.18), border_width=1,
+            border_color=tint(COLORS["danger"], 0.45), text_color=COLORS["danger"],
+            command=self._purge_suggestion_history,
+        ).pack(side="left")
+
+        # --------------------------------------------------------------
+        # 5.9.0 — réparation locale des réglages corrompus.
+        # --------------------------------------------------------------
+        repair_card = ctk.CTkFrame(
+            scroll, fg_color=COLORS["panel"], corner_radius=20,
+            border_width=1, border_color=COLORS["border"],
+        )
+        repair_card.pack(fill="x", padx=24, pady=12)
+        repair_card.grid_columnconfigure(0, weight=1)
+        ctk.CTkLabel(
+            repair_card, text=tr("RÉPARATION LOCALE DES RÉGLAGES"), font=FONT_H2,
+            text_color=COLORS["text"], anchor=rtl_anchor(), justify=rtl_justify(),
+        ).grid(row=0, column=0, sticky="w", padx=20, pady=(16, 4))
+        self.repair_status = ctk.CTkTextbox(
+            repair_card, height=110, font=FONT_SMALL, wrap="word",
+            fg_color=COLORS["bg"], border_width=1, border_color=COLORS["border"],
+        )
+        self.repair_status.grid(row=1, column=0, sticky="ew", padx=20, pady=(0, 8))
+        self.repair_status.configure(state="disabled")
+        repair_controls = ctk.CTkFrame(repair_card, fg_color="transparent")
+        repair_controls.grid(row=2, column=0, sticky="ew", padx=20, pady=(0, 12))
+        ctk.CTkButton(
+            repair_controls, text=tr("ANALYSER"), height=30, font=FONT_SMALL,
+            fg_color=COLORS["accent"], hover_color=COLORS["accent_hover"],
+            text_color=COLORS["bg"], command=self._refresh_repair_ui,
+        ).pack(side="left", padx=(0, 8))
+        self.repair_file_combo = ctk.CTkComboBox(
+            repair_controls, variable=self.repair_choice,
+            values=list(settings_repair.FILES), state="readonly",
+            height=30, font=FONT_SMALL, width=190,
+            command=lambda _value: self._on_repair_file_change(),
+        )
+        self.repair_file_combo.pack(side="left", padx=(0, 8))
+        self.repair_backup_combo = ctk.CTkComboBox(
+            repair_controls, variable=self.repair_backup_choice,
+            values=["(aucune sauvegarde)"], state="readonly",
+            height=30, font=FONT_SMALL, width=260,
+        )
+        self.repair_backup_combo.pack(side="left", padx=(0, 8))
+        self.repair_restore_button = ctk.CTkButton(
+            repair_controls, text="RESTAURER LA SAUVEGARDE", height=30, font=FONT_SMALL,
+            fg_color=tint(COLORS["danger"], 0.18), border_width=1,
+            border_color=tint(COLORS["danger"], 0.45), text_color=COLORS["danger"],
+            command=self._restore_settings_backup,
+        )
+        self.repair_restore_button.pack(side="left")
 
         dup_card = ctk.CTkFrame(
             scroll, fg_color=COLORS["panel"], corner_radius=20,
@@ -7780,9 +8467,33 @@ class TheGoldenCleanApp(ctk.CTk):
             text_color=COLORS["bg"],
             height=36,
             corner_radius=12,
-            command=self._check_updates,
+            command=lambda: self._check_updates(explicit=True),
         )
-        self.update_button.pack(pady=(0, 14))
+        self.update_button.pack(pady=(0, 8))
+        attach_tooltip(
+            self.update_button,
+            "Vérifie GitHub en HTTPS (stable uniquement). En mode hors ligne, "
+            "une confirmation avec avertissement est demandée avant l'appel.",
+        )
+        # 5.9.0 — mode hors ligne forcé, état toujours visible dans À propos.
+        self.offline_button = ctk.CTkButton(
+            card, text="", height=34, font=FONT_SMALL, anchor=rtl_anchor(),
+            fg_color=COLORS["panel_light"], border_width=1,
+            border_color=COLORS["border"], text_color=COLORS["text"],
+            command=self._toggle_offline_mode,
+        )
+        self.offline_button.pack(pady=(0, 4))
+        attach_tooltip(
+            self.offline_button,
+            "Bloque tout appel réseau automatique (updater, comparateur, assistant, "
+            "Console Dev). Une vérification explicitement demandée reste possible.",
+        )
+        self.offline_status_label = ctk.CTkLabel(
+            card, text="", font=FONT_SMALL, text_color=COLORS["text_muted"],
+            anchor=rtl_anchor(), justify=rtl_justify(), wraplength=660,
+        )
+        self.offline_status_label.pack(pady=(0, 8))
+        self._refresh_offline_ui()
         for fact in (
             "Télémétrie temps réel : CPU · RAM · GPU · Réseau · Disque",
             f"{len(cleaner.get_tasks())} modules de nettoyage certifiés sûrs",
@@ -8406,6 +9117,12 @@ class TheGoldenCleanApp(ctk.CTk):
 
     def _refresh_release_compare(self) -> None:
         """Récupère les deux dernières releases en arrière-plan (jamais sur la UI)."""
+        if self.offline_mode:
+            self._finish_release_compare([], self.release_compare_generation)
+            status = getattr(self, "release_compare_status", None)
+            if self._alive(status):
+                status.configure(text="Mode hors ligne : aucune requête réseau effectuée.")
+            return
         if self.release_compare_busy:
             return
         self.release_compare_busy = True
@@ -8505,6 +9222,14 @@ class TheGoldenCleanApp(ctk.CTk):
 
     def _refresh_update_assistant(self) -> None:
         """Lit les deux dernières releases stables hors du thread UI."""
+        if self.offline_mode:
+            self._finish_update_assistant([], self.update_assistant_generation)
+            status = getattr(self, "update_assistant_status", None)
+            if self._alive(status):
+                status.configure(
+                    text="Mode hors ligne : aucune requête réseau effectuée, aucun chiffre inventé."
+                )
+            return
         if self.update_assistant_busy:
             return
         self.update_assistant_busy = True
@@ -8896,7 +9621,7 @@ class TheGoldenCleanApp(ctk.CTk):
         if not _dev_semver_ok(pc_new) or not _dev_semver_ok(android_new):
             messagebox.showerror(
                 "Versions",
-                "Utilise une version stable au format X.Y.Z (ex. 5.8.0).\n"
+                "Utilise une version stable au format X.Y.Z (ex. 5.9.0).\n"
                 "Aucun suffixe bêta / rc n'est accepté.",
                 parent=self,
             )
@@ -9026,6 +9751,13 @@ class TheGoldenCleanApp(ctk.CTk):
         messagebox.showerror("Build", f"Build {DEV_REPOS[kind]['label']} échoué :\n{detail}", parent=self)
 
     def _dev_publish(self, kind: str) -> None:
+        if not offline.guard("Console Dev publication"):
+            messagebox.showinfo(
+                "Mode hors ligne",
+                "Mode hors ligne actif : aucune publication réseau n'a été effectuée.",
+                parent=self,
+            )
+            return
         if self.dev_busy:
             messagebox.showinfo("Occupé", "Une opération console dev est déjà en cours.", parent=self)
             return
@@ -9307,7 +10039,7 @@ class TheGoldenCleanApp(ctk.CTk):
         ).pack(side="left")
         ctk.CTkEntry(
             version_row, textvariable=self.dev_pc_next_var, width=110, height=34,
-            font=FONT_SMALL, placeholder_text="5.8.0",
+            font=FONT_SMALL, placeholder_text="5.9.0",
         ).pack(side="left", padx=(6, 14))
         ctk.CTkLabel(
             version_row, text="ANDROID", font=FONT_SMALL, text_color=COLORS["text_muted"]
@@ -9523,8 +10255,24 @@ class TheGoldenCleanApp(ctk.CTk):
         if self._alive(button):
             button.configure(state="disabled" if busy else "normal")
 
-    def _check_updates(self) -> None:
-        """Vérification GitHub en arrière-plan, avec verrou anti-doublon."""
+    def _check_updates(self, explicit: bool = False) -> None:
+        """Vérification GitHub en arrière-plan, avec verrou anti-doublon.
+
+        Au démarrage (``explicit=False``), le mode hors ligne bloque l'appel
+        avant toute requête. Depuis le bouton À propos (``explicit=True``), un
+        avertissement clair est affiché puis la vérification est autorisée.
+        """
+        self.update_check_timer = None
+        if self.offline_mode:
+            if not explicit:
+                log("Mise à jour : vérification automatique bloquée par le mode hors ligne.")
+                return
+            messagebox.showwarning(
+                "Mode hors ligne — vérification explicite",
+                offline.WARNING_MESSAGE,
+                parent=self,
+            )
+            log("Mise à jour : vérification explicite acceptée malgré le mode hors ligne.", "WARNING")
         if self.update_check_busy or self.update_busy:
             log("Mise à jour : vérification déjà en cours, ignorée.")
             return
@@ -9533,7 +10281,7 @@ class TheGoldenCleanApp(ctk.CTk):
 
         def worker() -> None:
             try:
-                release = updater.check_latest()
+                release = updater.check_latest(explicit=explicit)
             except Exception as exc:
                 log(f"Mise à jour : vérification impossible ({exc})", "WARNING")
                 release = None
@@ -9572,7 +10320,9 @@ class TheGoldenCleanApp(ctk.CTk):
 
         def worker() -> None:
             try:
-                path = updater.download_release(release)
+                # L'utilisateur vient de donner son consentement explicite au
+                # téléchargement : l'avertissement hors ligne a déjà été affiché.
+                path = updater.download_release(release, explicit=True)
             except Exception as exc:
                 try:
                     self.after(

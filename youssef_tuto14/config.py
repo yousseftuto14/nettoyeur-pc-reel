@@ -11,7 +11,7 @@ from pathlib import Path
 
 APP_NAME = "The Golden Clean"
 APP_TAGLINE = "The Golden Clean"
-VERSION = "5.8.0"
+VERSION = "5.9.0"
 AUTHOR = "Youssef"
 
 # Dépôt GitHub hébergeant les Releases de la version PC.
@@ -44,6 +44,9 @@ FAVORITES_FILE = APP_DATA / "favorite_tasks.json"
 TASK_LABELS_FILE = APP_DATA / "task_labels.json"  # 5.8.0 — étiquettes locales
 PERMISSION_HISTORY_FILE = APP_DATA / "permission_history.json"
 CLEAN_HISTORY_FILE = APP_DATA / "clean_history.json"
+# 5.9.0 — historique des suggestions : fichier distinct de clean_history.json.
+SUGGESTION_HISTORY_FILE = APP_DATA / "suggestion_history.json"
+REPAIR_BACKUP_DIR = BACKUP_DIR / "settings_repair"
 PROFILES_FILE = APP_DATA / "profiles.json"
 UPDATE_DIR = APP_DATA / "updates"
 UPDATE_HISTORY_FILE = UPDATE_DIR / "history.json"
@@ -90,6 +93,11 @@ SUGGESTION_COUNT = 3                  # suggestions affichées, sans action auto
 FREE_SPACE_LOW_RATIO = 0.10           # seuil d'espace libre signalé (dix pour cent)
 FREE_SPACE_LOW_BYTES = 5 * 1024**3    # et cinq Gio, pour les gros disques
 VOICE_TIMEOUT_SECONDS = 12            # une seule phrase, jamais d'écoute continue
+
+# 5.9.0 — arrêt d'urgence, historique des suggestions, hors ligne, réparation
+SUGGESTION_HISTORY_LIMIT = 400         # événements accepté/ignoré conservés localement
+MODULE_MAP_COLUMNS = 4                # colonnes de la grille des 34 tâches
+REPAIR_BACKUP_KEEP = 20               # dossiers de sauvegarde de réparation conservés
 
 
 

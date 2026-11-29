@@ -256,6 +256,16 @@ TRANSLATIONS: dict[str, str] = {
     "ACTUALISER LES RELEASES": "تحديث الإصدارات",
     "OUVRIR LES RELEASES GITHUB": "فتح إصدارات GitHub",
     "VOIR LA CLÉ PUBLIQUE": "عرض المفتاح العام",
+    # 5.9.0 — urgence, suggestions journalisées, hors ligne, carte, réparation
+    "ARRÊT D'URGENCE": "إيقاف الطوارئ",
+    "RÉACTIVER LES ACTIONS": "إعادة تفعيل الإجراءات",
+    "CARTE DES MODULES": "خريطة الوحدات",
+    "HISTORIQUE DES SUGGESTIONS": "سجل الاقتراحات",
+    "EXPORTER": "تصدير",
+    "RÉPARATION LOCALE DES RÉGLAGES": "إصلاح الإعدادات محلياً",
+    "ANALYSER": "تحليل",
+    "MODE HORS LIGNE : ON  (clic = OFF)": "وضع عدم الاتصال : تشغيل (انقر للإيقاف)",
+    "MODE HORS LIGNE : OFF  (clic = ON)": "وضع عدم الاتصال : إيقاف (انقر للتشغيل)",
 }
 
 _LISTENERS: list = []

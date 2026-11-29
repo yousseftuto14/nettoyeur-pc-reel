@@ -34,6 +34,8 @@ DEFAULTS = {
     "sound_enabled": True,       # sons courts de fin d'opération, désactivable
     # 5.8.0 — densité compacte appliquée en place, sans rebuild ni déplacement.
     "compact_mode": False,
+    # 5.9.0 — hors ligne forcé : aucun appel réseau automatique (aucune télémétrie).
+    "offline_mode": False,
     # 5.4.0 — ordre des cartes du tableau de bord (aucune carte ne peut disparaître)
     "dashboard_order": ["cpu", "ram", "gpu", "net"],
     # 5.4.0 — minuteur de session purement local (aucune action automatique)
@@ -290,6 +292,20 @@ def set_sound_enabled(enabled: bool) -> bool:
     data = load()
     data["sound_enabled"] = value
     save(data)
+    return value
+
+
+def get_offline_mode() -> bool:
+    """Mode hors ligne forcé et persistant (aucun réseau automatique)."""
+    return bool(load().get("offline_mode", False))
+
+
+def set_offline_mode(enabled: bool) -> bool:
+    """Persiste le mode hors ligne et retourne son nouvel état."""
+    value = bool(enabled)
+    data = load()
+    data["offline_mode"] = value
+    save(data, source="mode hors ligne")
     return value
 
 

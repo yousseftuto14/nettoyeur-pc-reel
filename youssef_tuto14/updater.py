@@ -18,12 +18,12 @@ import re
 from datetime import datetime
 from pathlib import Path
 
-from . import config
+from . import config, offline
 from .utils import log
 
 UPDATE_DIR = config.APP_DATA / "updates"
 UPDATE_HISTORY_FILE = config.UPDATE_HISTORY_FILE
-USER_AGENT = "TheGoldenClean-Updater/5.8"
+USER_AGENT = "TheGoldenClean-Updater/5.9"
 
 API_TIMEOUT_SECONDS = 15
 DOWNLOAD_TIMEOUT_SECONDS = 180
@@ -93,13 +93,16 @@ def _digest_from_asset(raw) -> str:
     return text if SHA256_RE.fullmatch(text) else ""
 
 
-def check_latest(repo: str | None = None) -> dict | None:
+def check_latest(repo: str | None = None, *, explicit: bool = False) -> dict | None:
     """Retourne la dernière release STABLE si elle est plus récente que la locale.
 
     Toute donnée manquante ou invalide (draft, bêta, taille absente, SHA-256
     absent, URL non HTTPS) fait refuser la release : aucune mise à jour n'est
-    proposée sur la base d'un JSON incomplet.
+    proposée sur la base d'un JSON incomplet. En mode hors ligne, aucun appel
+    réseau n'est effectué sauf demande explicite avec avertissement.
     """
+    if not offline.guard("vérification de mise à jour", explicit=explicit):
+        return None
     import json as _json
     import urllib.error
     import urllib.request
@@ -187,7 +190,9 @@ def check_latest(repo: str | None = None) -> dict | None:
     }
 
 
-def fetch_recent_releases(limit: int | None = None, repo: str | None = None) -> list[dict]:
+def fetch_recent_releases(
+    limit: int | None = None, repo: str | None = None, *, explicit: bool = False
+) -> list[dict]:
     """Deux dernières releases stables, telles que GitHub les fournit.
 
     Utilise le même endpoint HTTPS et les mêmes garde-fous que
@@ -195,6 +200,8 @@ def fetch_recent_releases(limit: int | None = None, repo: str | None = None) -> 
     absent reste vide et sera affiché comme « non fournie ». En cas d'erreur
     réseau, de JSON invalide ou de réponse inattendue, la liste est vide.
     """
+    if not offline.guard("comparateur de versions", explicit=explicit):
+        return []
     import urllib.error
     import urllib.request
 
@@ -504,8 +511,10 @@ def collect_update_history(compute_hashes: bool = True) -> list[dict]:
     return entries[: config.UPDATE_HISTORY_LIMIT]
 
 
-def download_release(release: dict) -> Path:
+def download_release(release: dict, *, explicit: bool = False) -> Path:
     """Télécharge et vérifie l'installateur avec écriture atomique."""
+    if not offline.guard("téléchargement de mise à jour", explicit=explicit):
+        raise ValueError(offline.BLOCK_MESSAGE)
     import urllib.error
     import urllib.request
 
